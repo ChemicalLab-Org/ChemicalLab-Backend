@@ -20,8 +20,11 @@ public class InstitutionalSupervision {
     private final InstitutionalAdministration administration;
 
     public Page list(SessionPrincipal actor, long institution, Section section, Library library, long after, int limit) {
-        return administration.scoped(actor, institution, false, admin ->
-            administration.page(switch (section) {
+        return administration.scoped(actor, institution, false, switch (section) {
+            case PERIODS, CLASSES, ENROLLMENTS, TEACHING -> InstitutionalAdministration.Capability.ACADEMIC;
+            case FACULTIES, RESOURCES -> InstitutionalAdministration.Capability.CONTENT;
+            case MEMBERS -> InstitutionalAdministration.Capability.GENERAL;
+        }, admin -> administration.page(switch (section) {
                 case PERIODS -> """
                     select id,name,open,valid_from,valid_until from evaluation_runtime.periods
                     where institution_id=? and id>?
@@ -33,7 +36,7 @@ public class InstitutionalSupervision {
                     where c.institution_id=? and c.id>?
                     """;
                 case MEMBERS -> """
-                    select m.id,coalesce(n.display_name,'Miembro #'||m.id) name,
+                    select m.id,coalesce(n.display_name,u.username) name,
                       case when m.valid_until<=statement_timestamp() then 'ENDED'
                            when not m.active then 'SUSPENDED' else 'ACTIVE' end state,
                       (select string_agg(g.role,',' order by g.role) from evaluation_runtime.roles g
@@ -41,6 +44,7 @@ public class InstitutionalSupervision {
                            and g.valid_from<=statement_timestamp()
                            and (g.valid_until is null or g.valid_until>statement_timestamp())) roles
                     from evaluation_runtime.memberships m
+                    join user_accounts u on u.id=m.account_id
                     left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
                     where m.institution_id=? and m.id>?
                     """;
@@ -78,7 +82,7 @@ public class InstitutionalSupervision {
     public Page events(SessionPrincipal actor, long institution, boolean includeAdministration,
                        Long member, long before, int limit) {
         if (before < 0 || limit < 1 || limit > 40) throw InstitutionalAdministration.invalid("Página inválida.");
-        return administration.scoped(actor, institution, false, admin -> {
+        return administration.scoped(actor, institution, false, InstitutionalAdministration.Capability.ROLES, admin -> {
             if (member != null) administration.require("evaluation_runtime.memberships", institution, member);
             var args = new ArrayList<Object>();
             var queries = new ArrayList<String>();

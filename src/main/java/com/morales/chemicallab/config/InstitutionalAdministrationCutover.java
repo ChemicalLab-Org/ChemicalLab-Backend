@@ -28,6 +28,7 @@ public class InstitutionalAdministrationCutover implements WebMvcConfigurer {
                 return true;
             }
         }).addPathPatterns("/api/admin", "/api/admin/**", "/api/users", "/api/users/**",
-                "/api/usage-metrics", "/api/usage-metrics/**");
+                "/api/usage-metrics", "/api/usage-metrics/**")
+                .excludePathPatterns("/api/admin/logs", "/api/admin/logs/**");
     }
 }

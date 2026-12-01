@@ -23,7 +23,7 @@ public class AgreementService {
                            String institutionName, boolean required) {}
     public record Text(Document document, String body) {}
     public record Item(Document document, Long subjectId, String decisionAuthority, Action currentAction) {}
-    public record Overview(boolean enabled, boolean globalBlocked, List<Item> items) {}
+    public record Overview(boolean enabled, boolean globalBlocked, List<Item> items, boolean institutionalPending) {}
     public record Decision(long id, long actorId, Long subjectId, Action action, OffsetDateTime recordedAt,
                            Document document) {}
     public record History(List<Decision> decisions, Long nextBefore) {}
@@ -61,7 +61,6 @@ public class AgreementService {
                 JOIN agreement_runtime.versions signed ON signed.id = d.version_id
                 WHERE d.series_id = s.id AND d.subject_id IS NOT DISTINCT FROM target.subject_id
                   AND signed.renewal = v.renewal AND (s.kind <> 'NOTICE' OR signed.id = v.id)
-                  AND (s.kind <> 'INSTITUTIONAL' OR grant_row.id IS NULL OR d.actor_id = :actor)
                 ORDER BY d.id DESC LIMIT 1
             ) latest ON true
             """;
@@ -114,11 +113,8 @@ public class AgreementService {
                     SELECT 1 FROM contracts c WHERE NOT EXISTS (
                         SELECT 1 FROM agreement_runtime.decisions d
                         JOIN agreement_runtime.versions signed ON signed.id = d.version_id
-                        JOIN agreement_runtime.current_authorities a ON a.series_id = c.id AND a.actor_id = d.actor_id
-                        JOIN agreement_runtime.valid_memberships m ON m.account_id = a.actor_id AND m.institution_id = :institution
-                        JOIN public.user_accounts u ON u.id = a.actor_id AND u.active
                         WHERE d.series_id = c.id AND d.action = 'ACCEPT' AND signed.renewal = c.renewal
-                          AND a.authority = 'INSTITUTION' AND a.subject_id IS NULL))
+                          AND d.subject_id IS NULL))
                 """).param("institution", institution).query(Boolean.class).single();
     }
 
@@ -164,7 +160,7 @@ public class AgreementService {
     }
 
     public Overview overview(long actor) {
-        if (!enabled) return new Overview(false, false, List.of());
+        if (!enabled) return new Overview(false, false, List.of(), false);
         var items = sql.sql(DOCUMENT + """
                 , target.subject_id, CASE WHEN s.authority = 'SELF' THEN 'SELF' ELSE grant_row.authority END AS permitted,
                   latest.action
@@ -175,7 +171,10 @@ public class AgreementService {
         boolean globalBlocked = items.stream().anyMatch(item -> item.document().institutionId() == null
                 && item.document().required() && Long.valueOf(actor).equals(item.subjectId())
                 && item.currentAction() != Action.ACCEPT);
-        return new Overview(true, globalBlocked, items);
+        boolean institutionalPending = items.stream().anyMatch(item -> item.document().required()
+                && item.document().kind().equals("INSTITUTIONAL") && "INSTITUTION".equals(item.decisionAuthority())
+                && item.currentAction() != Action.ACCEPT);
+        return new Overview(true, globalBlocked, items, institutionalPending);
     }
 
     public History history(long actor, long before) {

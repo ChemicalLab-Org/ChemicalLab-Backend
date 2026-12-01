@@ -61,6 +61,23 @@ public class AgreementReviews {
         return new Permissions(isPlatform(actor), schools);
     }
 
+    public record FamilyMember(long id, String name) {}
+
+    public List<FamilyMember> familyMembers(long actor, long institution, long after) {
+        requireReviewer(actor,institution,false);
+        if (after<0) throw failure(HttpStatus.BAD_REQUEST,"Página inválida.");
+        return sql.sql("""
+            SELECT m.id,coalesce(n.display_name,u.username) name
+            FROM agreement_runtime.active_memberships m JOIN user_accounts u ON u.id=m.account_id AND u.active
+            LEFT JOIN administration_runtime.member_names n ON n.membership_id=m.id
+            WHERE m.institution_id=:school AND m.id>:after AND EXISTS (
+              SELECT 1 FROM evaluation_runtime.roles r WHERE r.membership_id=m.id AND r.role='ESTUDIANTE'
+              AND r.revoked_at IS NULL AND r.valid_from<=statement_timestamp()
+              AND (r.valid_until IS NULL OR r.valid_until>statement_timestamp()))
+            ORDER BY m.id LIMIT 21
+            """).param("school",institution).param("after",after).query(FamilyMember.class).list();
+    }
+
     public List<FamilyStatus> familyStatus(long actor) {
         if (!agreements.enabled()) return List.of();
         return sql.sql("""
@@ -79,7 +96,7 @@ public class AgreementReviews {
     @Transactional
     public Review director(long actor, long institution, long membership, DirectorInput input) {
         requireReviewer(actor, institution, true);
-        validate(input.result(), input.evidenceReference(), input.validUntil(), input.requestId());
+        validate(input.result(), input.evidenceReference(), input.validUntil(), input.requestId(), true);
         lockInstitution(institution);
         long subject = member(institution, membership);
         if (subject == actor) throw failure(HttpStatus.FORBIDDEN, "La revisión requiere otra cuenta.");
@@ -109,7 +126,7 @@ public class AgreementReviews {
     public Review family(long actor, long institution, long membership, FamilyInput input) {
         if (agreements.enabled()) lockInstitution(institution);
         requireReviewer(actor, institution, false);
-        validate(input.result(), input.evidenceReference(), input.validUntil(), input.requestId());
+        validate(input.result(), input.evidenceReference(), input.validUntil(), input.requestId(), false);
         long subject = sql.sql("""
                 SELECT account_id FROM evaluation_runtime.memberships WHERE id = :id AND institution_id = :institution FOR UPDATE
                 """).param("id", membership).param("institution", institution).query(Long.class).optional()
@@ -222,11 +239,12 @@ public class AgreementReviews {
                 .orElseThrow(() -> failure(HttpStatus.NOT_FOUND, "No se encontró un acuerdo para este colegio."));
     }
 
-    private static void validate(Enum<?> result, String reference, OffsetDateTime until, UUID request) {
+    private static void validate(Enum<?> result, String reference, OffsetDateTime until, UUID request, boolean indefiniteAllowed) {
         if (result == null || request == null || reference == null || !reference.matches("[A-Z0-9][A-Z0-9_-]{5,63}")) {
             throw failure(HttpStatus.BAD_REQUEST, "Indica el resultado, la clave de solicitud y una referencia interna válida.");
         }
-        if (result.name().equals("VERIFIED") != (until != null)) {
+        if ((!result.name().equals("VERIFIED") && until != null)
+                || (result.name().equals("VERIFIED") && until == null && !indefiniteAllowed)) {
             throw failure(HttpStatus.BAD_REQUEST, "Indica una vigencia únicamente para la verificación favorable.");
         }
     }

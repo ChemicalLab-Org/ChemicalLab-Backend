@@ -15,6 +15,7 @@ import java.util.List;
 public class AgreementController {
     private final AgreementService agreements;
     private final AgreementReviews reviews;
+    private final com.morales.chemicallab.service.InstitutionalAdministration administration;
 
     @GetMapping("/public")
     public ResponseEntity<List<AgreementService.Document>> documents() {
@@ -62,6 +63,7 @@ public class AgreementController {
     @PostMapping("/review/directors/{institution}/{membership}")
     public ResponseEntity<AgreementReviews.Review> reviewDirector(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long institution, @PathVariable long membership, @RequestBody AgreementReviews.DirectorInput input) {
+        administration.requireLegacyVerification(actor);
         return fresh(reviews.director(actor.userId(), institution, membership, input));
     }
 
@@ -70,6 +72,12 @@ public class AgreementController {
             @PathVariable long institution, @PathVariable long membership, @RequestParam long document,
             @RequestParam(defaultValue = "9223372036854775807") long before) {
         return fresh(reviews.directorHistory(actor.userId(), institution, membership, document, before));
+    }
+
+    @GetMapping("/review/families/{institution}")
+    public ResponseEntity<List<AgreementReviews.FamilyMember>> familyMembers(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @RequestParam(defaultValue="0") long after) {
+        return fresh(reviews.familyMembers(actor.userId(),institution,after));
     }
 
     @PostMapping("/review/families/{institution}/{membership}")

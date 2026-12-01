@@ -115,12 +115,28 @@ class AuditReliabilityDbTest {
         }finally{restarted.close();}
     }
     @Test void auditApisAreReadOnlyPagedAndDatabaseGuardPreservesHistory() throws Exception {
-        String token=f.login(f.account(Role.ADMINISTRADOR,null,"3","A"));
+        var operator = f.account(Role.ADMINISTRADOR,null,"3","A");
+        String token = f.login(operator);
+        assertThat(f.request("GET","/api/admin/logs?size=100",token,null).statusCode()).isEqualTo(403);
+        try {
+            f.sql().execute("create schema administration_runtime");
+            f.sql().execute("create table administration_runtime.platform_authority(account_id bigint primary key)");
+            f.sql().update("insert into administration_runtime.platform_authority values(?)",operator.getId());
+            assertTechnicalAuditApi(token);
+        } finally {
+            f.sql().execute("drop table if exists administration_runtime.platform_authority");
+            f.sql().execute("drop schema if exists administration_runtime");
+        }
+    }
+    private void assertTechnicalAuditApi(String token) throws Exception {
         assertThat(f.request("GET","/api/admin/logs?size=100",token,null).statusCode()).isEqualTo(200);
         assertThat(f.request("GET","/api/admin/logs?size=101",token,null).statusCode()).isEqualTo(400);
         assertThat(f.request("GET","/api/admin/logs?page=-1",token,null).statusCode()).isEqualTo(400);
         var first=f.json.readTree(f.request("GET","/api/admin/logs?eventType=LOGIN_SUCCESS&size=1",token,null).body());
-        long id=first.get("content").get(0).get("id").asLong();
+        var record=first.get("content").get(0);
+        assertThat(record.path("actorUsername").isNull()).isTrue();
+        assertThat(record.path("metadata").isNull()).isTrue();
+        long id=record.get("id").asLong();
         // Existing global advice maps unsupported methods to 500; it still exposes no mutation.
         assertThat(f.request("DELETE","/api/admin/logs/"+id,token,null).statusCode()).isEqualTo(500);
         assertThat(f.request("PATCH","/api/admin/logs/"+id,token,"{}").statusCode()).isEqualTo(500);

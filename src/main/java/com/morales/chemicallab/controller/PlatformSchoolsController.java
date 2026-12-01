@@ -1,0 +1,108 @@
+package com.morales.chemicallab.controller;
+
+import com.morales.chemicallab.security.SessionPrincipal;
+import com.morales.chemicallab.service.PlatformSchools;
+import com.morales.chemicallab.service.PlatformSchools.*;
+import com.morales.chemicallab.service.InstitutionalAdministration.Page;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+
+@RestController
+@RequiredArgsConstructor
+@RequestMapping("/api/platform")
+class PlatformSchoolsController {
+    private static final String SCHOOLS = "/schools/v1";
+    private final PlatformSchools schools;
+
+    @GetMapping(SCHOOLS)
+    ResponseEntity<Page> schools(@AuthenticationPrincipal SessionPrincipal actor,
+            @RequestParam(defaultValue="") String search, @RequestParam(defaultValue="0") long after,
+            @RequestParam(defaultValue="20") int limit, @RequestParam(defaultValue="false") boolean verified) {
+        return fresh(schools.schools(actor,search,verified,after,limit));
+    }
+
+    @GetMapping("/users/v1")
+    ResponseEntity<Page> users(@AuthenticationPrincipal SessionPrincipal actor, @RequestParam(defaultValue="") String search,
+            @RequestParam(defaultValue="") String school, @RequestParam(defaultValue="0") long after,
+            @RequestParam(defaultValue="20") int limit) {
+        return fresh(schools.users(actor,search,school,after,limit));
+    }
+
+    @GetMapping(SCHOOLS + "/{school}")
+    ResponseEntity<Detail> detail(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school) {
+        return fresh(schools.detail(actor,school));
+    }
+
+    @PostMapping(value=SCHOOLS, consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    ResponseEntity<Issued> register(@AuthenticationPrincipal SessionPrincipal actor, @Valid @RequestPart Registration command,
+            @RequestPart(required=false) MultipartFile attachment) {
+        return fresh(schools.register(actor,command,attachment));
+    }
+
+    @PostMapping(SCHOOLS + "/credential-delivery")
+    ResponseEntity<Issued> delivery(@AuthenticationPrincipal SessionPrincipal actor, @Valid @RequestBody Delivery command) {
+        return fresh(schools.delivery(actor,command));
+    }
+
+    @PatchMapping(SCHOOLS + "/{school}")
+    ResponseEntity<Void> rename(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @Valid @RequestBody Rename command) {
+        schools.rename(actor,school,command);
+        return done();
+    }
+
+    @PutMapping(SCHOOLS + "/{school}/principal")
+    ResponseEntity<Void> designate(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @RequestBody Designation command) {
+        schools.designate(actor,school,command);
+        return done();
+    }
+
+    @PostMapping(SCHOOLS + "/{school}/verification")
+    ResponseEntity<Void> verify(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @Valid @RequestBody Verification command) {
+        schools.verify(actor,school,command);
+        return done();
+    }
+
+    @PostMapping(SCHOOLS + "/{school}/principal/recovery")
+    ResponseEntity<Issued> recover(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @Valid @RequestBody Recovery command) {
+        return fresh(schools.recover(actor,school,command));
+    }
+
+    @PostMapping(value=SCHOOLS + "/{school}/documents", consumes=MediaType.MULTIPART_FORM_DATA_VALUE)
+    ResponseEntity<Document> upload(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @RequestParam UUID operationId, @RequestPart MultipartFile attachment) {
+        return fresh(schools.upload(actor,school,operationId,attachment));
+    }
+
+    @GetMapping(SCHOOLS + "/{school}/documents/{document}")
+    ResponseEntity<byte[]> download(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @PathVariable UUID document) {
+        var file=schools.download(actor,school,document);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_PDF)
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename(file.filename(), StandardCharsets.UTF_8).build().toString())
+                .header("X-Content-Type-Options","nosniff").body(file.data());
+    }
+
+    private static <T> ResponseEntity<T> fresh(T data) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(data);
+    }
+
+    private static ResponseEntity<Void> done() {
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+}

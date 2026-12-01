@@ -87,6 +87,21 @@ class SubscriptionController {
         return fresh(ledger.overview(school, actor.userId()));
     }
 
+    @GetMapping("/platform/courtesies/v1")
+    ResponseEntity<SubscriptionLedger.CourtesyPage> platformCourtesies(@AuthenticationPrincipal SessionPrincipal actor,
+            @RequestParam(defaultValue="") String search, @RequestParam(required=false) SubscriptionLedger.CourtesyStatus status,
+            @RequestParam(defaultValue="9223372036854775807") long before, @RequestParam(defaultValue="20") int limit) {
+        operator(actor);
+        return fresh(ledger.platformCourtesies(search,status,before,limit));
+    }
+
+    @GetMapping(PLATFORM + "/courtesies/{grant}")
+    ResponseEntity<List<SubscriptionLedger.CourtesyHistory>> courtesyHistory(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @PathVariable java.util.UUID grant) {
+        operator(actor);
+        return fresh(ledger.courtesyHistory(school,grant));
+    }
+
     @GetMapping(PLATFORM + "/courtesies")
     ResponseEntity<List<SubscriptionLedger.Courtesy>> courtesies(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long school, @RequestParam(defaultValue = "9223372036854775807") long before) {
@@ -105,6 +120,7 @@ class SubscriptionController {
     ResponseEntity<Void> verify(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
                                 @Valid @RequestBody Verification input) {
         operator(actor);
+        administration.requireLegacyVerification(actor);
         ledger.verifySchool(school, actor.userId(), evidence(input.evidenceReference()));
         return noContent();
     }
@@ -113,6 +129,7 @@ class SubscriptionController {
     ResponseEntity<Void> authority(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
                                    @Valid @RequestBody Authority input) {
         operator(actor);
+        administration.requireLegacyVerification(actor);
         ledger.recordAuthority(school, input.accountId(), actor.userId(), evidence(input.evidenceReference()), input.validUntil());
         return noContent();
     }

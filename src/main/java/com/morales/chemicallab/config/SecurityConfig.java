@@ -55,7 +55,8 @@ public class SecurityConfig {
     private String allowedOrigins;
 
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    public SecurityFilterChain securityFilterChain(HttpSecurity http,
+            com.morales.chemicallab.security.PlatformAuthority platformAuthority) throws Exception {
         http
                 // API REST sin estado: no necesitamos CSRF (no hay cookies de sesión) ni sesiones HTTP
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
@@ -102,9 +103,9 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.PATCH, "/api/users/*/deactivate").hasRole(ADMIN)
                         .requestMatchers(HttpMethod.PATCH, "/api/users/*/activate").hasRole(ADMIN)
 
-                        // Logs / trazabilidad del sistema — solo ADMINISTRADOR
-                        // (queda cubierto por /api/admin/** pero se declara explícito por claridad)
-                        .requestMatchers("/api/admin/logs/**").hasRole(ADMIN)
+                        .requestMatchers("/api/admin/logs/**", "/api/platform/status/v1")
+                        .access((authentication, request) -> new org.springframework.security.authorization.AuthorizationDecision(
+                                platformAuthority.allows(authentication.get())))
 
                         // Consulta de métricas de uso — solo ADMINISTRADOR
                         // (cubierto por /api/admin/** pero se declara explícito por claridad)

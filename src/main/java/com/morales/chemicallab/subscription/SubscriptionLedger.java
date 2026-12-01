@@ -211,6 +211,30 @@ public class SubscriptionLedger implements InitializingBean {
     }
 
     @Transactional
+    public void recordPrincipalAuthority(long school, long account, long operator, String reference, OffsetDateTime expiry) {
+        enabled();
+        lock(school);
+        sql.sql("""
+                INSERT INTO subscription_runtime.authority(institution_id,account_id,granted_by,evidence_ref,valid_until,indefinite)
+                VALUES (:school,:account,:operator,:reference,:expiry,CAST(:expiry AS timestamptz) IS NULL)
+                """).param("school", school).param("account", account).param("operator", operator)
+                .param("reference", reference).param("expiry", expiry, java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
+        audit(school, operator, null, "AUTHORITY_VERIFIED", null);
+    }
+
+    public String platformTerm(long school) {
+        enabled();
+        return sql.sql("""
+                SELECT CASE WHEN s.trial_end>statement_timestamp() THEN 'TRIAL'
+                   WHEN EXISTS (%s) THEN 'PAID'
+                   WHEN (%s) IS NOT NULL THEN 'COURTESY'
+                   ELSE 'NONE' END
+                FROM subscription_runtime.school s WHERE s.institution_id=:school
+                """.formatted(PAID.formatted(":school"), COURTESY.formatted(":school")))
+                .param("school", school).param("mode", settings.mode().name()).query(String.class).optional().orElse("NONE");
+    }
+
+    @Transactional
     public Contract reserve(long school, long actor) {
         enabled();
         lock(school);
@@ -439,6 +463,42 @@ public class SubscriptionLedger implements InitializingBean {
     private void lock(long school) {
         sql.sql("SELECT pg_advisory_xact_lock(evaluation_runtime.institution_lock(:school))")
                 .param("school", school).query((rs, n) -> true).single();
+    }
+
+    record PlatformCourtesy(long id, UUID grantId, long institutionId, String school, String status,
+                            OffsetDateTime startsAt, OffsetDateTime endsAt, String reason) {}
+    record CourtesyHistory(String action, OffsetDateTime startsAt, OffsetDateTime endsAt,
+                           String reason, OffsetDateTime recordedAt) {}
+    record CourtesyPage(List<PlatformCourtesy> items, Long nextBefore) {}
+    enum CourtesyStatus { ACTIVE, SCHEDULED, EXPIRED, WITHDRAWN }
+
+    CourtesyPage platformCourtesies(String search, CourtesyStatus status, long before, int limit) {
+        enabled();
+        if (before<1 || limit<1 || limit>40 || search.length()>120) {
+            throw error(HttpStatus.BAD_REQUEST, "Revisa los filtros de cortesía.");
+        }
+        var rows = sql.sql("""
+            SELECT * FROM (
+              SELECT c.id,c.grant_id,c.institution_id,i.name school,c.starts_at,c.ends_at,c.reason,
+                  CASE WHEN c.action='WITHDRAW' THEN 'WITHDRAWN'
+                       WHEN c.starts_at>statement_timestamp() THEN 'SCHEDULED'
+                       WHEN c.ends_at<=statement_timestamp() THEN 'EXPIRED' ELSE 'ACTIVE' END status
+              FROM subscription_runtime.current_courtesy c
+              JOIN evaluation_runtime.institutions i ON i.id=c.institution_id
+              WHERE strpos(lower(i.name),lower(:search))>0 AND c.id<:before
+            ) visible WHERE (:status='' OR status=:status) ORDER BY id DESC LIMIT :limit
+            """).param("search",search.strip()).param("before",before).param("status",status==null?"":status.name())
+                .param("limit",limit+1).query(PlatformCourtesy.class).list();
+        return rows.size()<=limit ? new CourtesyPage(rows,null)
+                : new CourtesyPage(rows.subList(0,limit),rows.get(limit-1).id());
+    }
+
+    List<CourtesyHistory> courtesyHistory(long school, UUID grant) {
+        enabled();
+        return sql.sql("""
+            SELECT action,starts_at,ends_at,reason,recorded_at FROM subscription_runtime.courtesy
+            WHERE institution_id=:school AND grant_id=:grant ORDER BY id DESC LIMIT 100
+            """).param("school",school).param("grant",grant).query(CourtesyHistory.class).list();
     }
 
     List<Courtesy> courtesies(long school, long before) {
