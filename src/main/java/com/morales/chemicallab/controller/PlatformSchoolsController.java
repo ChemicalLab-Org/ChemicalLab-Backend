@@ -39,6 +39,18 @@ class PlatformSchoolsController {
         return fresh(schools.users(actor,search,school,after,limit));
     }
 
+    @GetMapping(SCHOOLS + "/courtesy-options")
+    ResponseEntity<java.util.List<CourtesySchool>> courtesySchools(@AuthenticationPrincipal SessionPrincipal actor,
+            @RequestParam(defaultValue="") String search) {
+        return fresh(schools.courtesySchools(actor,search));
+    }
+
+    @PostMapping("/users/v1/{membership}/recovery")
+    ResponseEntity<Issued> recoverUser(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long membership,
+            @Valid @RequestBody Recovery command) {
+        return fresh(schools.recoverUser(actor,membership,command));
+    }
+
     @GetMapping(SCHOOLS + "/{school}")
     ResponseEntity<Detail> detail(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school) {
         return fresh(schools.detail(actor,school));
@@ -53,6 +65,12 @@ class PlatformSchoolsController {
     @PostMapping(SCHOOLS + "/credential-delivery")
     ResponseEntity<Issued> delivery(@AuthenticationPrincipal SessionPrincipal actor, @Valid @RequestBody Delivery command) {
         return fresh(schools.delivery(actor,command));
+    }
+
+    @PostMapping(SCHOOLS + "/credential-delivery/status")
+    ResponseEntity<Void> deliveryStatus(@AuthenticationPrincipal SessionPrincipal actor, @Valid @RequestBody Delivery command) {
+        schools.deliveryStatus(actor,command);
+        return done();
     }
 
     @PatchMapping(SCHOOLS + "/{school}")

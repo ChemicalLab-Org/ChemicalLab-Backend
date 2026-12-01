@@ -66,6 +66,7 @@ public class PlatformSchools {
     public record Recovery(@NotNull UUID operationId, @NotBlank @Size(max=500) String reason, boolean confirmed) {}
     public record Rename(@NotBlank @Size(max=200) String name) {}
     public record Document(UUID id, String filename, OffsetDateTime createdAt, long size) {}
+    public record CourtesySchool(long id, String name, String administrativeStatus) {}
     public record Download(String filename, byte[] data) {}
     public record Administrator(long membershipId, String name, String username, boolean principal, boolean schoolAdministrator) {}
     public record Detail(Map<String,Object> school, List<Administrator> administrators, List<Document> documents,
@@ -159,28 +160,37 @@ public class PlatformSchools {
     }
 
     public Issued delivery(SessionPrincipal actor, Delivery command) {
-        return platform(actor, () -> {
-            String lookup = command.recovery() ? """
-                select r.institution_id,r.membership_id from administration_runtime.principal_recoveries r
-                where r.operation_id=? and r.operator_id=?
-                """ : """
-                select r.institution_id,p.membership_id from administration_runtime.registration_receipts r
-                join administration_runtime.provision_receipts p on p.operation_id=r.operation_id
-                where r.operation_id=? and r.actor_id=?
-                """;
-            var issued = jdbc.queryForList(lookup,command.operationId(),actor.userId()).stream().findFirst()
-                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,"No hay una emisión confirmada."));
-            long school = ((Number)issued.get("institution_id")).longValue();
-            long membership = ((Number)issued.get("membership_id")).longValue();
-            admin.lock(school,false);
-            Principal principal = principal(school);
-            if (principal.membershipId()!=membership) throw changedOperation();
-            var user = accounts.findById(principal.accountId()).orElseThrow(InstitutionalAdministration::denied);
-            sessions.lock(user);
-            String temporary = temporary(command.recovery() ? "recovery" : "registration",actor,school,command.operationId());
-            if (!Boolean.TRUE.equals(user.getTemporaryPassword()) || !passwords.matches(temporary,user.getPassword())) throw changedOperation();
-            return new Issued(school,user.getUsername(),temporary);
-        });
+        return platform(actor, () -> readDelivery(actor, command, true));
+    }
+
+    public void deliveryStatus(SessionPrincipal actor, Delivery command) {
+        platform(actor, () -> readDelivery(actor, command, false));
+    }
+
+    private Issued readDelivery(SessionPrincipal actor, Delivery command, boolean reveal) {
+        String kind = command.recovery() ? "recovery" : "registration";
+        // The status check waits for the issuing operation without acquiring school or account locks.
+        if (!reveal) operationLock(kind, command.operationId());
+        String lookup = command.recovery() ? """
+            select r.institution_id,r.membership_id from administration_runtime.principal_recoveries r
+            where r.operation_id=? and r.operator_id=?
+            """ : """
+            select r.institution_id,p.membership_id from administration_runtime.registration_receipts r
+            join administration_runtime.provision_receipts p on p.operation_id=r.operation_id
+            where r.operation_id=? and r.actor_id=?
+            """;
+        var receipt = jdbc.queryForList(lookup, command.operationId(), actor.userId()).stream().findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No hay una entrega pendiente."));
+        long school = ((Number)receipt.get("institution_id")).longValue();
+        long membership = ((Number)receipt.get("membership_id")).longValue();
+        if (reveal) admin.lock(school,false);
+        Principal principal = recoverablePrincipal(school, membership);
+        var user = accounts.findById(principal.accountId()).orElseThrow(InstitutionalAdministration::denied);
+        if (reveal) sessions.lock(user);
+        String temporary = temporary(kind,actor,school,command.operationId());
+        if (!Boolean.TRUE.equals(user.getActive()) || !Boolean.TRUE.equals(user.getTemporaryPassword())
+                || !passwords.matches(temporary,user.getPassword())) throw changedOperation();
+        return reveal ? new Issued(school,user.getUsername(),temporary) : null;
     }
 
     public void rename(SessionPrincipal actor, long school, Rename command) {
@@ -272,34 +282,46 @@ public class PlatformSchools {
     }
 
     public Issued recover(SessionPrincipal actor, long school, Recovery command) {
+        return platform(actor, () -> resetPrincipal(actor,school,null,command));
+    }
+
+    public Issued recoverUser(SessionPrincipal actor, long membership, Recovery command) {
         return platform(actor, () -> {
-            if (!command.confirmed()) throw invalid("Confirma que verificaste la solicitud de recuperación.");
-            String reason = label(command.reason(), 500);
-            admin.lock(school, true);
-            Principal principal = principal(school);
-            var user = accounts.findById(principal.accountId()).orElseThrow(InstitutionalAdministration::denied);
-            sessions.lock(user);
-            operationLock("recovery", command.operationId());
-            String temporary = temporary("recovery", actor, school, command.operationId());
-            var replay = jdbc.query("""
-                select institution_id,membership_id,operator_id,reason from administration_runtime.principal_recoveries where operation_id=?
-                """, (rs,n) -> {
-                    if (rs.getLong(1)!=school || rs.getLong(2)!=principal.membershipId() || rs.getLong(3)!=actor.userId()
-                            || !reason.equals(rs.getString(4)) || !Boolean.TRUE.equals(user.getTemporaryPassword())
-                            || !passwords.matches(temporary,user.getPassword())) throw changedOperation();
-                    return true;
-                }, command.operationId());
-            if (replay.isEmpty()) {
-                user.setPassword(passwords.encode(temporary));
-                user.setTemporaryPassword(true);
-                accounts.saveAndFlush(user);
-                jdbc.update("insert into administration_runtime.principal_recoveries(operation_id,institution_id,membership_id,operator_id,reason) values(?,?,?,?,?)",
-                        command.operationId(),school,principal.membershipId(),actor.userId(),reason);
-                audit.recordWarning(LogEventType.PASSWORD_RESET, "UserAccount", user.getId(), null,null,null,"institutionId=" + school);
-                admin.evidence(actor, school, "PRINCIPAL_RECOVERED", "InstitutionMembership", principal.membershipId(), principal.membershipId());
-            }
-            return new Issued(school,user.getUsername(),temporary);
+            long school = jdbc.queryForList("""
+                select institution_id from evaluation_runtime.memberships where id=?
+                """, Long.class, membership).stream().findFirst().orElseThrow(InstitutionalAdministration::denied);
+            return resetPrincipal(actor,school,membership,command);
         });
+    }
+
+    private Issued resetPrincipal(SessionPrincipal actor, long school, Long membership, Recovery command) {
+        if (!command.confirmed()) throw invalid("Confirma que verificaste la solicitud de recuperación.");
+        String reason = label(command.reason(), 500);
+        admin.lock(school, true);
+        Principal principal = recoverablePrincipal(school,membership);
+        var user = accounts.findById(principal.accountId()).orElseThrow(InstitutionalAdministration::denied);
+        sessions.lock(user);
+        if (!Boolean.TRUE.equals(user.getActive())) throw denied();
+        operationLock("recovery", command.operationId());
+        String temporary = temporary("recovery", actor, school, command.operationId());
+        var replay = jdbc.query("""
+            select institution_id,membership_id,operator_id,reason from administration_runtime.principal_recoveries where operation_id=?
+            """, (rs,n) -> {
+                if (rs.getLong(1)!=school || rs.getLong(2)!=principal.membershipId() || rs.getLong(3)!=actor.userId()
+                        || !reason.equals(rs.getString(4)) || !Boolean.TRUE.equals(user.getTemporaryPassword())
+                        || !passwords.matches(temporary,user.getPassword())) throw changedOperation();
+                return true;
+            }, command.operationId());
+        if (replay.isEmpty()) {
+            user.setPassword(passwords.encode(temporary));
+            user.setTemporaryPassword(true);
+            accounts.saveAndFlush(user);
+            jdbc.update("insert into administration_runtime.principal_recoveries(operation_id,institution_id,membership_id,operator_id,reason) values(?,?,?,?,?)",
+                    command.operationId(),school,principal.membershipId(),actor.userId(),reason);
+            audit.recordWarning(LogEventType.PASSWORD_RESET, "UserAccount", user.getId(), null,null,null,"institutionId=" + school);
+            admin.evidence(actor, school, "PRINCIPAL_RECOVERED", "InstitutionMembership", principal.membershipId(), principal.membershipId());
+        }
+        return new Issued(school,user.getUsername(),temporary);
     }
 
     public Document upload(SessionPrincipal actor, long school, UUID operation, MultipartFile file) {
@@ -319,9 +341,40 @@ public class PlatformSchools {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,"No se encontró ese PDF.")));
     }
 
+    private static final String RECOVERABLE_PRINCIPAL = """
+        u.active and u.role='INSTITUCIONAL' and m.active and m.valid_from<=statement_timestamp()
+          and (m.valid_until is null or m.valid_until>statement_timestamp())
+          and exists(select 1 from administration_runtime.principals p
+                     where p.institution_id=m.institution_id and p.membership_id=m.id)
+          and exists(select 1 from evaluation_runtime.roles g
+                     where g.institution_id=m.institution_id and g.membership_id=m.id and g.role='ADMIN_INSTITUCION'
+                     and g.revoked_at is null and g.valid_from<=statement_timestamp()
+                     and (g.valid_until is null or g.valid_until>statement_timestamp()))
+        """;
+
+    private Principal recoverablePrincipal(long school, Long membership) {
+        return jdbc.query("""
+            select m.id,m.account_id from evaluation_runtime.memberships m
+            join user_accounts u on u.id=m.account_id
+            where m.institution_id=? and (?::bigint is null or m.id=?) and
+            """ + RECOVERABLE_PRINCIPAL,
+                (rs,n) -> new Principal(rs.getLong(1),rs.getLong(2)), school, membership, membership)
+                .stream().findFirst().orElseThrow(InstitutionalAdministration::denied);
+    }
+
+    public List<CourtesySchool> courtesySchools(SessionPrincipal actor, String search) {
+        return platform(actor, () -> jdbc.query("""
+            select i.id,i.name,%s administrative_status
+            from subscription_runtime.school s join evaluation_runtime.institutions i on i.id=s.institution_id
+            where strpos(lower(i.name),?)>0 order by lower(i.name),i.id limit 10
+            """.formatted(SubscriptionLedger.PLATFORM_ADMINISTRATIVE_STATUS),
+            (rs,n) -> new CourtesySchool(rs.getLong(1),rs.getString(2),rs.getString(3)), search(search)));
+    }
+
     public Page users(SessionPrincipal actor, String query, String school, long after, int limit) {
         return platform(actor, () -> admin.page("""
             select m.id, i.name school, coalesce(n.display_name,u.username) name,u.username,
+              (%s) can_recover,
               u.active account_active, m.active and m.valid_from<=statement_timestamp()
                 and (m.valid_until is null or m.valid_until>statement_timestamp()) membership_active,
               coalesce((select string_agg(g.role,', ' order by g.role) from evaluation_runtime.roles g
@@ -333,7 +386,7 @@ public class PlatformSchools {
             join user_accounts u on u.id=m.account_id left join administration_runtime.member_names n on n.membership_id=m.id
             where strpos(lower(concat_ws(' ',u.username,n.display_name)),?)>0
               and strpos(lower(i.name),?)>0 and m.id>?
-            """, after, limit, "id", search(query),search(school)));
+            """.formatted(RECOVERABLE_PRINCIPAL), after, limit, "id", search(query),search(school)));
     }
 
     private Document saveDocument(SessionPrincipal actor, long school, UUID operation, ValidatedFile file) {
@@ -360,7 +413,11 @@ public class PlatformSchools {
     private void annotate(Map<String,Object> row) {
         long school = ((Number) row.get("id")).longValue();
         row.put("contract_accepted", agreements.mayActivateInstitution(school));
-        row.put("term",subscriptions.platformTerm(school));
+        var access = subscriptions.platformAccess(school);
+        row.put("administrative_status",access.administrativeStatus());
+        row.put("term",access.term());
+        row.put("courtesy_until",access.courtesyUntil());
+        row.put("next_courtesy_start",access.nextCourtesyStart());
     }
 
     private boolean verified(long school) {

@@ -95,6 +95,13 @@ class SubscriptionController {
         return fresh(ledger.platformCourtesies(search,status,before,limit));
     }
 
+    @PostMapping("/platform/courtesies/v1/{school}")
+    ResponseEntity<SubscriptionLedger.PlatformCourtesyResult> savePlatformCourtesy(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @RequestBody SubscriptionLedger.CourtesyCommand command) {
+        operator(actor);
+        return fresh(ledger.savePlatformCourtesy(school,actor.userId(),command));
+    }
+
     @GetMapping(PLATFORM + "/courtesies/{grant}")
     ResponseEntity<List<SubscriptionLedger.CourtesyHistory>> courtesyHistory(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long school, @PathVariable java.util.UUID grant) {

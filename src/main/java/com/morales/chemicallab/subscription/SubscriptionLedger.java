@@ -222,16 +222,34 @@ public class SubscriptionLedger implements InitializingBean {
         audit(school, operator, null, "AUTHORITY_VERIFIED", null);
     }
 
-    public String platformTerm(long school) {
+    public static final String PLATFORM_ADMINISTRATIVE_STATUS = """
+        CASE WHEN i.active THEN 'ENABLED'
+             WHEN s.trial_start IS NOT NULL OR EXISTS (
+                 SELECT 1 FROM administration_runtime.changes a
+                 WHERE a.institution_id=i.id AND a.action='INSTITUTION_SUSPENDED')
+             THEN 'SUSPENDED' ELSE 'PENDING' END
+        """;
+
+    public record PlatformAccess(String name, String administrativeStatus, String term,
+                                 OffsetDateTime courtesyUntil, OffsetDateTime nextCourtesyStart) {}
+
+    public PlatformAccess platformAccess(long school) {
         enabled();
         return sql.sql("""
-                SELECT CASE WHEN s.trial_end>statement_timestamp() THEN 'TRIAL'
-                   WHEN EXISTS (%s) THEN 'PAID'
-                   WHEN (%s) IS NOT NULL THEN 'COURTESY'
-                   ELSE 'NONE' END
-                FROM subscription_runtime.school s WHERE s.institution_id=:school
-                """.formatted(PAID.formatted(":school"), COURTESY.formatted(":school")))
-                .param("school", school).param("mode", settings.mode().name()).query(String.class).optional().orElse("NONE");
+                SELECT i.name,%s administrative_status,
+                    CASE WHEN s.trial_end>statement_timestamp() THEN 'TRIAL'
+                         WHEN EXISTS (%s) THEN 'PAID'
+                         WHEN active_courtesy.until IS NOT NULL THEN 'COURTESY'
+                         ELSE 'NONE' END term, active_courtesy.until courtesy_until,
+                    (SELECT min(starts_at) FROM subscription_runtime.current_courtesy
+                     WHERE institution_id=i.id AND action<>'WITHDRAW'
+                       AND starts_at>statement_timestamp()) next_courtesy_start
+                FROM evaluation_runtime.institutions i
+                LEFT JOIN subscription_runtime.school s ON s.institution_id=i.id
+                CROSS JOIN LATERAL (SELECT (%s) until) active_courtesy
+                WHERE i.id=:school
+                """.formatted(PLATFORM_ADMINISTRATIVE_STATUS, PAID.formatted("i.id"), COURTESY.formatted("i.id")))
+                .param("school", school).param("mode", settings.mode().name()).query(PlatformAccess.class).single();
     }
 
     @Transactional
@@ -491,6 +509,22 @@ public class SubscriptionLedger implements InitializingBean {
                 .param("limit",limit+1).query(PlatformCourtesy.class).list();
         return rows.size()<=limit ? new CourtesyPage(rows,null)
                 : new CourtesyPage(rows.subList(0,limit),rows.get(limit-1).id());
+    }
+
+    record PlatformCourtesyResult(PlatformCourtesy current, PlatformAccess access) {}
+
+    @Transactional
+    public PlatformCourtesyResult savePlatformCourtesy(long school, long actor, CourtesyCommand command) {
+        Courtesy receipt = courtesy(school,actor,command);
+        var current = sql.sql("""
+            SELECT c.id,c.grant_id,c.institution_id,i.name school,c.starts_at,c.ends_at,c.reason,
+                  CASE WHEN c.action='WITHDRAW' THEN 'WITHDRAWN'
+                       WHEN c.starts_at>statement_timestamp() THEN 'SCHEDULED'
+                       WHEN c.ends_at<=statement_timestamp() THEN 'EXPIRED' ELSE 'ACTIVE' END status
+            FROM subscription_runtime.current_courtesy c JOIN evaluation_runtime.institutions i ON i.id=c.institution_id
+            WHERE c.institution_id=:school AND c.grant_id=:grant
+            """).param("school",school).param("grant",receipt.grantId()).query(PlatformCourtesy.class).single();
+        return new PlatformCourtesyResult(current,platformAccess(school));
     }
 
     List<CourtesyHistory> courtesyHistory(long school, UUID grant) {
