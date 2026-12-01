@@ -86,6 +86,23 @@ public class AgreementService {
 
     public boolean enabled() { return enabled; }
 
+    public void installInstitutionalContract(long institution, String name) {
+        if (!sql.sql("SELECT to_regclass('agreement_runtime.school_contract_template') IS NOT NULL")
+                .query(Boolean.class).single()) return;
+        var template = sql.sql("""
+                SELECT body FROM agreement_runtime.school_contract_template ORDER BY version DESC LIMIT 1
+                """).query(String.class).optional().orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.CONFLICT, "Publica primero el modelo de condiciones institucionales."));
+        long series = sql.sql("""
+                INSERT INTO agreement_runtime.series(code,kind,institution_id,authority,required)
+                VALUES ('condiciones-colegio','INSTITUTIONAL',:school,'INSTITUTION',true) RETURNING id
+                """).param("school", institution).query(Long.class).single();
+        sql.sql("""
+                INSERT INTO agreement_runtime.versions(series_id,version,renewal,title,body,change_summary)
+                VALUES (:series,1,1,'Condiciones institucionales',:body,'Primera publicación para el colegio')
+                """).param("series", series).param("body", "Colegio contratante: " + name + "\n\n" + template).update();
+    }
+
     public boolean mayActivateInstitution(long institution) {
         if (!enabled) return true;
         return sql.sql("""

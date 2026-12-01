@@ -13,6 +13,8 @@ import java.util.Arrays;
 public class SubscriptionSettings {
     public enum Mode { DISABLED, LOCAL_TEST, MERCADO_PAGO_TEST }
 
+    private boolean accessEnabled;
+    private boolean paymentsDisabled;
     private Mode mode = Mode.DISABLED;
     private URI localApi;
     private URI returnUrl;
@@ -24,7 +26,7 @@ public class SubscriptionSettings {
     private String buyerEmail = "";
 
     public void validate(Environment environment) {
-        if (!enabled()) return;
+        if (!paymentsEnabled()) return;
         if (Arrays.asList(environment.getActiveProfiles()).contains("prod")) {
             throw new IllegalStateException("Subscription testing is unavailable with the prod profile");
         }
@@ -55,7 +57,10 @@ public class SubscriptionSettings {
                 && url.getPort() == -1 && "/subscriptions/checkout".equals(url.getPath());
     }
 
-    public boolean enabled() { return mode != Mode.DISABLED; }
+    public boolean enabled() { return accessEnabled || mode != Mode.DISABLED; }
+    public boolean paymentsEnabled() { return !paymentsDisabled && mode != Mode.DISABLED; }
+    public void setAccessEnabled(boolean accessEnabled) { this.accessEnabled = accessEnabled; }
+    public void setPaymentsDisabled(boolean paymentsDisabled) { this.paymentsDisabled = paymentsDisabled; }
     Mode mode() { return mode; }
     URI api() { return mode == Mode.LOCAL_TEST ? localApi : URI.create("https://api.mercadopago.com"); }
     String returnUrl(long institutionId) {

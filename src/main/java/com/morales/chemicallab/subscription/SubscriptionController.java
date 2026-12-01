@@ -72,6 +72,7 @@ class SubscriptionController {
     @PostMapping(SCHOOL + "/checkout")
     ResponseEntity<SubscriptionLedger.Overview> checkout(@AuthenticationPrincipal SessionPrincipal actor,
                                                          @PathVariable long school, @RequestBody Map<String,Object> command) {
+        ledger.paymentsEnabled();
         if (command.size() != 1 || !Boolean.TRUE.equals(command.get("confirmed"))) {
             throw error(HttpStatus.BAD_REQUEST, "Confirme la autorización para abrir el checkout de prueba.");
         }
@@ -81,8 +82,23 @@ class SubscriptionController {
 
     @PostMapping(SCHOOL + "/cancel-renewal")
     ResponseEntity<SubscriptionLedger.Overview> cancel(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school) {
+        ledger.paymentsEnabled();
         ledger.requestCancellation(school, actor.userId());
         return fresh(ledger.overview(school, actor.userId()));
+    }
+
+    @GetMapping(PLATFORM + "/courtesies")
+    ResponseEntity<List<SubscriptionLedger.Courtesy>> courtesies(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @RequestParam(defaultValue = "9223372036854775807") long before) {
+        operator(actor);
+        return fresh(ledger.courtesies(school, before));
+    }
+
+    @PostMapping(PLATFORM + "/courtesies")
+    ResponseEntity<SubscriptionLedger.Courtesy> courtesy(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @RequestBody SubscriptionLedger.CourtesyCommand command) {
+        operator(actor);
+        return fresh(ledger.courtesy(school, actor.userId(), command));
     }
 
     @PostMapping(PLATFORM + "/verify")
@@ -105,7 +121,7 @@ class SubscriptionController {
     ResponseEntity<Void> notify(@RequestParam("data.id") String id,
             @RequestHeader("x-signature") String signature, @RequestHeader("x-request-id") String request,
             @RequestBody Map<String,Object> body) {
-        ledger.enabled();
+        ledger.paymentsEnabled();
         if (!validSignature(id, request, signature, settings.webhookSecret(), Instant.now())
                 || !(body.get("data") instanceof Map<?,?> data)
                 || !id.equalsIgnoreCase(Objects.toString(data.get("id"), ""))

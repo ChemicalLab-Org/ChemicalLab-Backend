@@ -18,6 +18,10 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.Size;
+import com.morales.chemicallab.subscription.SubscriptionLedger;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
@@ -42,6 +46,7 @@ public class InstitutionalAdministration {
     private final PasswordEncoder passwords;
     private final AuditLogWriter audit;
     private final AgreementService agreements;
+    private final SubscriptionLedger subscriptions;
 
     public enum MemberRole { ADMIN_INSTITUCION, DOCENTE, ESTUDIANTE }
     public enum MemberState { SUSPEND, RESUME, END }
@@ -54,6 +59,10 @@ public class InstitutionalAdministration {
     }
 
     public record Access(boolean adopted, boolean enabled, boolean platform) {}
+    public record Roles(boolean schoolAdministrator, boolean teacher, boolean student, long teacherSchools) {}
+    public record AccountCommand(UUID operationId, String username, String displayName,
+                                 @Email @Size(max=254) String email, String temporaryPassword) {}
+    public record AccountReceipt(long membershipId, String username) {}
     public record NewAccount(String username, String displayName) {}
     public record CreatedMember(long membershipId, String username, String temporaryPassword) {}
     public record Page(List<Map<String,Object>> items, Long nextAfter) {}
@@ -69,6 +78,103 @@ public class InstitutionalAdministration {
         return new Access(adopted, enabled, enabled && runtime.unit(actor, null, null, false, null, () -> platform(actor)));
     }
 
+    public Roles roles(SessionPrincipal actor) {
+        return available(actor, () -> rolesForActor(actor));
+    }
+
+    private Roles rolesForActor(SessionPrincipal actor) {
+        return jdbc.queryForObject("""
+            select coalesce(bool_or(g.role='ADMIN_INSTITUCION'),false),
+                   coalesce(bool_or(g.role='DOCENTE'),false),
+                   coalesce(bool_or(g.role='ESTUDIANTE'),false),
+                   count(distinct m.institution_id) filter (where g.role='DOCENTE')
+            from evaluation_runtime.memberships m join user_accounts u on u.id=m.account_id
+            join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
+            cross join (select statement_timestamp() at) t
+            where m.account_id=? and
+            """ + EvaluationRuntime.ROLE, (rs, n) -> new Roles(rs.getBoolean(1), rs.getBoolean(2), rs.getBoolean(3), rs.getLong(4)),
+            actor.userId());
+    }
+
+    public AccountReceipt createTeacher(SessionPrincipal actor, long institution, AccountCommand input) {
+        return scoped(actor, institution, true, admin -> provision(actor, institution, 0, MemberRole.DOCENTE, input));
+    }
+
+    public record RosterSummary(long students, long createdEvaluations, long openEvaluations) {}
+
+    public RosterSummary rosterSummary(SessionPrincipal actor, long institution, long clazz) {
+        return available(actor, () -> {
+            lock(institution, false);
+            if (!runtime.rights(actor, institution, clazz).teacher()) throw denied();
+            return jdbc.queryForObject("""
+                with t as (select ?::bigint institution, ?::bigint clazz, ?::bigint actor, statement_timestamp() at)
+                select (select count(distinct e.id) from evaluation_runtime.enrollments e
+                    join evaluation_runtime.memberships m on m.id=e.membership_id
+                    join evaluation_runtime.roles g on g.membership_id=m.id and g.role='ESTUDIANTE'
+                    join user_accounts u on u.id=m.account_id
+                    where e.institution_id=t.institution and e.class_id=t.clazz and %s and %s),
+                  (select count(*) from evaluation_runtime.resources r where r.institution_id=t.institution
+                    and r.origin_class_id=t.clazz and r.author_account_id=t.actor),
+                  (select count(distinct d.resource_id) from evaluation_runtime.deliveries d
+                    where d.institution_id=t.institution and d.class_id=t.clazz and d.starts_at<=t.at and d.due_at>t.at)
+                from t
+                """.formatted(EvaluationRuntime.ROLE, EvaluationRuntime.EPISODE),
+                (rs, n) -> new RosterSummary(rs.getLong(1), rs.getLong(2), rs.getLong(3)), institution, clazz, actor.userId());
+        });
+    }
+
+    public AccountReceipt createStudent(SessionPrincipal actor, long institution, long clazz, AccountCommand input) {
+        return available(actor, () -> {
+            lock(institution, true);
+            if (!runtime.rights(actor, institution, clazz).teacher() || rolesForActor(actor).teacherSchools() != 1) throw denied();
+            return provision(actor, institution, clazz, MemberRole.ESTUDIANTE, input);
+        });
+    }
+
+    private AccountReceipt provision(SessionPrincipal actor, long institution, long clazz, MemberRole role, AccountCommand input) {
+        if (input.operationId() == null || !PasswordPolicy.valid(input.temporaryPassword())) {
+            throw invalid("Indica una contraseña temporal válida y una operación.");
+        }
+        String email = input.email() == null || input.email().isBlank() ? null : input.email().strip();
+        String digest = runtime.digest(runtime.encode(java.util.Arrays.asList(input.username(), input.displayName(), email)));
+        jdbc.queryForObject("select pg_advisory_xact_lock(hashtextextended('chemical-lab/provision/'||?,0))",
+                Object.class, input.operationId().toString());
+        var rows = jdbc.query("""
+            select r.membership_id,r.actor_id,r.institution_id,r.class_id,r.role,r.request_hash,u.username,u.password,u.temporary_password
+            from administration_runtime.provision_receipts r join evaluation_runtime.memberships m on m.id=r.membership_id
+            join user_accounts u on u.id=m.account_id where r.operation_id=?
+            """, (rs, n) -> {
+                if (rs.getLong("actor_id") != actor.userId() || rs.getLong("institution_id") != institution
+                        || rs.getLong("class_id") != clazz || !role.name().equals(rs.getString("role"))
+                        || !digest.equals(rs.getString("request_hash")) || !rs.getBoolean("temporary_password")
+                        || !passwords.matches(input.temporaryPassword(), rs.getString("password"))) {
+                    throw conflict("La operación ya se utilizó con otros datos o la contraseña temporal cambió.");
+                }
+                return new AccountReceipt(rs.getLong("membership_id"), rs.getString("username"));
+            }, input.operationId());
+        if (!rows.isEmpty()) return rows.get(0);
+        if (role == MemberRole.ADMIN_INSTITUCION) {
+            requireFirstAdministrator(institution);
+        } else if (subscriptions.blocked(institution)) {
+            throw new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "La vigencia institucional terminó.");
+        }
+        var created = createMember(actor, institution, new NewAccount(input.username(), input.displayName()),
+                input.temporaryPassword(), email);
+        grantRole(actor, institution, created.membershipId(), role);
+        if (clazz != 0) {
+            var until = jdbc.queryForObject("""
+                select p.valid_until from evaluation_runtime.classes c join evaluation_runtime.periods p on p.id=c.period_id
+                where c.id=? and c.institution_id=?
+                """, Timestamp.class, clazz, institution).toInstant();
+            insertEpisode(actor, institution, new NewEpisode(clazz, created.membershipId(), until), null);
+        }
+        jdbc.update("""
+            insert into administration_runtime.provision_receipts
+            (operation_id,actor_id,institution_id,class_id,role,request_hash,membership_id) values(?,?,?,?,?,?,?)
+            """, input.operationId(), actor.userId(), institution, clazz, role.name(), digest, created.membershipId());
+        return new AccountReceipt(created.membershipId(), created.username());
+    }
+
     public Page institutions(SessionPrincipal actor, boolean asPlatform, long after, int limit) {
         return available(actor, () -> asPlatform
             ? platformOnly(actor, () -> page("""
@@ -78,7 +184,7 @@ public class InstitutionalAdministration {
                     """,
                     after, limit, "id"))
             : page("""
-                select i.id,i.name,i.active from evaluation_runtime.institutions i where i.active and exists(
+                select i.id,i.name,i.active from evaluation_runtime.institutions i where exists(
                     select 1
                 """ + ADMINS + """
                     and m.account_id=? and m.institution_id=i.id)
@@ -86,12 +192,28 @@ public class InstitutionalAdministration {
                 """, after, limit, "id", actor.userId()));
     }
 
-    public long createInstitution(SessionPrincipal actor, String name) {
+    public long createInstitution(SessionPrincipal actor, String name, UUID operation) {
         String label = label(name, 200);
         return available(actor, () -> platformOnly(actor, () -> {
+            if (operation != null) {
+                jdbc.queryForObject("select pg_advisory_xact_lock(hashtextextended('chemical-lab/new-school/'||?,0))",
+                        Object.class, operation.toString());
+                var existing = jdbc.query("""
+                    select actor_id,name,institution_id from administration_runtime.school_receipts where operation_id=?
+                    """, (rs, n) -> {
+                        if (rs.getLong(1)!=actor.userId() || !label.equals(rs.getString(2))) {
+                            throw conflict("La operación de alta ya se utilizó con otros datos.");
+                        }
+                        return rs.getLong(3);
+                    }, operation);
+                if (!existing.isEmpty()) return existing.get(0);
+            }
             long institution = id("insert into evaluation_runtime.institutions(name,active) values(?,?) returning id", label, !agreements.enabled());
             jdbc.update("insert into evaluation_runtime.quotas(institution_id,max_rows,max_bytes) values(?,10000,67108864)", institution);
+            if (agreements.enabled()) agreements.installInstitutionalContract(institution, label);
             evidence(actor, institution, "INSTITUTION_CREATED", "Institution", institution, null);
+            if (operation != null) jdbc.update("insert into administration_runtime.school_receipts values(?,?,?,?)",
+                    operation, actor.userId(), label, institution);
             return institution;
         }));
     }
@@ -110,17 +232,45 @@ public class InstitutionalAdministration {
         }));
     }
 
+    public record Representation(long membershipId, long accountId, String name, Long documentId, String documentTitle) {}
+
+    public List<Representation> representation(SessionPrincipal actor, long institution) {
+        return available(actor, () -> platformOnly(actor, () -> jdbc.query("""
+            select m.id, m.account_id, coalesce(n.display_name,u.username), v.id, v.title
+            from evaluation_runtime.memberships m join user_accounts u on u.id=m.account_id
+            join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
+            left join administration_runtime.member_names n on n.membership_id=m.id
+            left join agreement_runtime.series s on s.institution_id=m.institution_id and s.kind='INSTITUTIONAL'
+            left join agreement_runtime.current_versions v on v.series_id=s.id
+            cross join (select statement_timestamp() at) t
+            where m.institution_id=? and g.role='ADMIN_INSTITUCION' and
+            """ + EvaluationRuntime.ROLE + " order by 3,4",
+            (rs, n) -> new Representation(rs.getLong(1), rs.getLong(2), rs.getString(3),
+                    rs.getObject(4, Long.class), rs.getString(5)), institution)));
+    }
+
+    public AccountReceipt issueFirstAdmin(SessionPrincipal actor, long institution, AccountCommand input) {
+        return available(actor, () -> platformOnly(actor, () -> {
+            lock(institution, true);
+            return provision(actor, institution, 0, MemberRole.ADMIN_INSTITUCION, input);
+        }));
+    }
+
     public CreatedMember firstAdmin(SessionPrincipal actor, long institution, NewAccount request) {
         return available(actor, () -> platformOnly(actor, () -> {
             lock(institution, true);
-            if (!exists("select exists(select 1 from evaluation_runtime.institutions where id=?)", institution)) throw denied();
-            if (exists("""
-                select exists(select 1 from evaluation_runtime.roles where institution_id=? and role='ADMIN_INSTITUCION')
-                """, institution)) throw conflict("La institución ya tuvo un administrador.");
+            requireFirstAdministrator(institution);
             CreatedMember member = createMember(actor, institution, request);
             grantRole(actor, institution, member.membershipId(), MemberRole.ADMIN_INSTITUCION);
             return member;
         }));
+    }
+
+    private void requireFirstAdministrator(long institution) {
+        if (!exists("select exists(select 1 from evaluation_runtime.institutions where id=?)", institution)) throw denied();
+        if (exists("""
+            select exists(select 1 from evaluation_runtime.roles where institution_id=? and role='ADMIN_INSTITUCION')
+            """, institution)) throw conflict("La institución ya tuvo un administrador.");
     }
 
     public CreatedMember member(SessionPrincipal actor, long institution, NewAccount request) {
@@ -128,13 +278,16 @@ public class InstitutionalAdministration {
     }
 
     private CreatedMember createMember(SessionPrincipal actor, long institution, NewAccount request) {
+        return createMember(actor, institution, request, PasswordPolicy.temporary(), null);
+    }
+
+    private CreatedMember createMember(SessionPrincipal actor, long institution, NewAccount request, String temporary, String email) {
         String username = request.username();
         if (username == null || !username.matches("[A-Za-z0-9][A-Za-z0-9._-]{2,63}")) {
             throw invalid("Usa un identificador nuevo de 3 a 64 caracteres sin espacios.");
         }
         String name = label(request.displayName(), 200);
-        String temporary = PasswordPolicy.temporary();
-        long account = users.saveAndFlush(UserAccount.builder().username(username).password(passwords.encode(temporary))
+        long account = users.saveAndFlush(UserAccount.builder().username(username).email(email).password(passwords.encode(temporary))
                 .role(Role.INSTITUCIONAL).active(true).temporaryPassword(true).build()).getId();
         long membership = id("""
             insert into evaluation_runtime.memberships(institution_id,account_id,valid_from)
@@ -265,42 +418,44 @@ public class InstitutionalAdministration {
     }
 
     public long episode(SessionPrincipal actor, long institution, NewEpisode request, Teaching faculty) {
-        return scoped(actor, institution, true, admin -> {
-            long membership = request.membershipId();
-            long clazz = request.classId();
-            String table = faculty == null ? "enrollments" : "teaching";
-            String type = faculty == null ? "Enrollment" : "TeachingAssignment";
-            String role = faculty == null ? "ESTUDIANTE" : "DOCENTE";
-            if (request.until() == null || !request.until().isAfter(runtime.now())) throw invalid("Indica una fecha de fin futura.");
-            // The scope lock serializes writers and prevents re-admitting an enrolled account.
-            if (faculty == null && exists("""
-                select exists(select 1 from evaluation_runtime.enrollments where institution_id=? and class_id=? and membership_id=?)
-                """, institution, clazz, membership)) throw conflict("La matrícula ya tiene un episodio.");
-            String column = faculty == null ? "account_id" : "faculty";
-            String value = faculty == null ? "u.id" : "?";
-            var args = new java.util.ArrayList<Object>();
-            if (faculty != null) args.add(faculty.name());
-            args.addAll(List.of(Timestamp.from(request.until()), clazz, institution, membership, role));
-            long episode = id("""
-                insert into evaluation_runtime.%s(institution_id,class_id,membership_id,%s,valid_from,valid_until)
-                select m.institution_id,c.id,m.id,%s,t.at,least(?,p.valid_until,m.valid_until,g.valid_until)
-                from evaluation_runtime.classes c join evaluation_runtime.periods p on p.id=c.period_id
-                join evaluation_runtime.institutions i on i.id=c.institution_id
-                join evaluation_runtime.memberships m on m.institution_id=i.id
-                join user_accounts u on u.id=m.account_id
-                join evaluation_runtime.roles g on g.membership_id=m.id
-                cross join (select statement_timestamp() at) t
-                where c.id=? and i.id=? and m.id=? and g.role=? and %s and %s returning id
-                """.formatted(table, column, value, EvaluationRuntime.ROLE, EvaluationRuntime.CLASS), args.toArray());
-            evidence(actor, institution, faculty == null ? "ENROLLMENT_CREATED" : "TEACHING_ASSIGNED", type, episode, membership);
-            return episode;
-        });
+        return scoped(actor, institution, true, admin -> insertEpisode(actor, institution, request, faculty));
+    }
+
+    private long insertEpisode(SessionPrincipal actor, long institution, NewEpisode request, Teaching faculty) {
+        long membership = request.membershipId();
+        long clazz = request.classId();
+        String table = faculty == null ? "enrollments" : "teaching";
+        String type = faculty == null ? "Enrollment" : "TeachingAssignment";
+        String role = faculty == null ? "ESTUDIANTE" : "DOCENTE";
+        if (request.until() == null || !request.until().isAfter(runtime.now())) throw invalid("Indica una fecha de fin futura.");
+        // The scope lock serializes writers and prevents re-admitting an enrolled account.
+        if (faculty == null && exists("""
+            select exists(select 1 from evaluation_runtime.enrollments where institution_id=? and class_id=? and membership_id=?)
+            """, institution, clazz, membership)) throw conflict("La matrícula ya tiene un episodio.");
+        String column = faculty == null ? "account_id" : "faculty";
+        String value = faculty == null ? "u.id" : "?";
+        var args = new java.util.ArrayList<Object>();
+        if (faculty != null) args.add(faculty.name());
+        args.addAll(List.of(Timestamp.from(request.until()), clazz, institution, membership, role));
+        long episode = id("""
+            insert into evaluation_runtime.%s(institution_id,class_id,membership_id,%s,valid_from,valid_until)
+            select m.institution_id,c.id,m.id,%s,t.at,least(?,p.valid_until,m.valid_until,g.valid_until)
+            from evaluation_runtime.classes c join evaluation_runtime.periods p on p.id=c.period_id
+            join evaluation_runtime.institutions i on i.id=c.institution_id
+            join evaluation_runtime.memberships m on m.institution_id=i.id
+            join user_accounts u on u.id=m.account_id
+            join evaluation_runtime.roles g on g.membership_id=m.id
+            cross join (select statement_timestamp() at) t
+            where c.id=? and i.id=? and m.id=? and g.role=? and %s and %s returning id
+            """.formatted(table, column, value, EvaluationRuntime.ROLE, EvaluationRuntime.CLASS), args.toArray());
+        evidence(actor, institution, faculty == null ? "ENROLLMENT_CREATED" : "TEACHING_ASSIGNED", type, episode, membership);
+        return episode;
     }
 
     public void endEpisode(SessionPrincipal actor, long institution, long episode, boolean teaching) {
         scoped(actor, institution, true, admin -> {
             String table = teaching ? "teaching" : "enrollments";
-            long member = id("update " + ACADEMIC + table + """
+            long member = id("update " + ACADEMIC + table + " " + """
                 set ended_at=statement_timestamp() where id=? and institution_id=? and ended_at is null returning membership_id
                 """, episode, institution);
             evidence(actor, institution, teaching ? "TEACHING_ENDED" : "ENROLLMENT_ENDED",

@@ -14,6 +14,8 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
+import java.util.List;
+import java.util.UUID;
 
 @RestController
 @RequiredArgsConstructor
@@ -26,12 +28,35 @@ public class InstitutionalAdministrationController {
     private final InstitutionalSupervision supervision;
 
     public record Id(long id) {}
-    public record InstitutionName(String name) {}
+    public record InstitutionName(String name, UUID operationId) {}
     public record Status(@NotNull Boolean active) {}
 
     @GetMapping(SCOPES + "/access")
     public ResponseEntity<Access> access(@AuthenticationPrincipal SessionPrincipal actor) {
         return fresh(admin.access(actor));
+    }
+
+    @GetMapping(SCOPES + "/roles")
+    public ResponseEntity<Roles> roles(@AuthenticationPrincipal SessionPrincipal actor) {
+        return fresh(admin.roles(actor));
+    }
+
+    @PostMapping(INSTITUTION + "/teachers")
+    public ResponseEntity<AccountReceipt> teacher(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @Valid @RequestBody AccountCommand command) {
+        return fresh(admin.createTeacher(actor, institution, command));
+    }
+
+    @GetMapping("/institutions/{institution}/classes/{clazz}/roster/v1")
+    public ResponseEntity<RosterSummary> roster(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @PathVariable long clazz) {
+        return fresh(admin.rosterSummary(actor, institution, clazz));
+    }
+
+    @PostMapping("/institutions/{institution}/classes/{clazz}/roster/v1/students")
+    public ResponseEntity<AccountReceipt> student(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @PathVariable long clazz, @Valid @RequestBody AccountCommand command) {
+        return fresh(admin.createStudent(actor, institution, clazz, command));
     }
 
     @GetMapping(SCOPES + "/institutions")
@@ -48,7 +73,7 @@ public class InstitutionalAdministrationController {
 
     @PostMapping(PLATFORM)
     public ResponseEntity<Id> create(@AuthenticationPrincipal SessionPrincipal actor, @RequestBody InstitutionName body) {
-        return fresh(new Id(admin.createInstitution(actor, body.name())));
+        return fresh(new Id(admin.createInstitution(actor, body.name(), body.operationId())));
     }
 
     @PatchMapping(PLATFORM + "/{institution}/state")
@@ -56,6 +81,18 @@ public class InstitutionalAdministrationController {
             @PathVariable long institution, @Valid @RequestBody Status body) {
         admin.institutionState(actor, institution, body.active());
         return noContent();
+    }
+
+    @GetMapping(PLATFORM + "/{institution}/representation")
+    public ResponseEntity<List<Representation>> representation(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution) {
+        return fresh(admin.representation(actor, institution));
+    }
+
+    @PostMapping(PLATFORM + "/{institution}/first-administrator/issue")
+    public ResponseEntity<AccountReceipt> issueFirstAdmin(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @Valid @RequestBody AccountCommand command) {
+        return fresh(admin.issueFirstAdmin(actor, institution, command));
     }
 
     @PostMapping(PLATFORM + "/{institution}/first-administrator")

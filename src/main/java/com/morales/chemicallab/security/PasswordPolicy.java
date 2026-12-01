@@ -8,7 +8,7 @@ import java.util.*;
 /** One policy for all new secrets. Never used to reject an existing login password. */
 public final class PasswordPolicy {
     public static final int MIN = 15, MAX = 128, MAX_BYTES = 512;
-    public static final String MESSAGE = "Usa entre 15 y 128 caracteres Unicode (máximo 512 bytes UTF-8). Se permiten espacios; evita contraseñas comunes o repetidas.";
+    public static final String MESSAGE = "Usa entre 15 y 128 caracteres. Elige una contraseña única y evita combinaciones comunes.";
     private static final Set<String> COMMON = load();
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";

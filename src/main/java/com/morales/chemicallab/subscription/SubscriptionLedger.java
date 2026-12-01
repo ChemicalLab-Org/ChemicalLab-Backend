@@ -22,9 +22,13 @@ public class SubscriptionLedger implements InitializingBean {
     public record Options(boolean enabled, List<School> schools, Long nextAfter) {}
     public record Overview(String mode, long institutionId, String name, boolean administrativeActive,
                            boolean canContract, boolean canCancel, Plan plan, int activeUsers, long usedBytes,
-                           String status, OffsetDateTime trialStart, OffsetDateTime trialEnd,
+                           String status, OffsetDateTime trialStart, OffsetDateTime trialEnd, OffsetDateTime courtesyUntil,
                            OffsetDateTime paidFrom, OffsetDateTime paidUntil, OffsetDateTime nextCharge,
                            String checkoutUrl) {}
+    public record Courtesy(long id, java.util.UUID grantId, long actorId, String action, OffsetDateTime startsAt,
+                           OffsetDateTime endsAt, String reason, OffsetDateTime recordedAt) {}
+    public record CourtesyCommand(UUID operationId, UUID grantId, String action, OffsetDateTime startsAt,
+                                  OffsetDateTime endsAt, String reason) {}
     public record Operation(long id, String event, String outcome, OffsetDateTime recordedAt) {}
     record Contract(UUID ref, long institutionId, long actorId, long authorityId, String mode, String providerId,
                     String status, OffsetDateTime sentAt, OffsetDateTime cancelAt, OffsetDateTime closedAt,
@@ -50,6 +54,11 @@ public class SubscriptionLedger implements InitializingBean {
               AND b.approved_at<=statement_timestamp() AND b.starts_at<=statement_timestamp()
               AND b.ends_at>statement_timestamp()
             """;
+    private static final String COURTESY = """
+            SELECT max(ends_at) FROM subscription_runtime.current_courtesy
+            WHERE institution_id=%s AND action<>'WITHDRAW' AND starts_at<=statement_timestamp()
+              AND ends_at>statement_timestamp()
+            """;
     private final JdbcClient sql;
     private final SubscriptionSettings settings;
     private final AgreementService agreements;
@@ -66,7 +75,7 @@ public class SubscriptionLedger implements InitializingBean {
     @Override
     public void afterPropertiesSet() {
         settings.validate(environment);
-        if (settings.enabled()) sql.sql("SELECT version FROM subscription_runtime.plan ORDER BY version DESC LIMIT 1")
+        if (settings.enabled()) sql.sql("SELECT version FROM subscription_runtime.courtesy_version WHERE version=1")
                 .query(Integer.class).single();
     }
 
@@ -97,7 +106,7 @@ public class SubscriptionLedger implements InitializingBean {
                 SELECT %s, i.name,i.active,s.seats,q.used_bytes,s.trial_start,s.trial_end,
                        paid.starts_at,paid.ends_at,c.next_charge,c.provider_status,c.closed_at,
                        c.cancel_requested_at,c.checkout_url,c.provider_id,c.ref,c.actor_id,c.sent_at,
-                       s.trial_end>statement_timestamp() AS in_trial,
+                       s.trial_end>statement_timestamp() AS in_trial, (%s) courtesy_until,
                        EXISTS (SELECT 1 FROM subscription_runtime.invoice b JOIN subscription_runtime.contract prior
                            ON prior.ref=b.contract_ref WHERE prior.institution_id=s.institution_id
                            AND prior.provider_mode=:mode AND b.status='APPROVED' AND b.ends_at>statement_timestamp()) prepaid
@@ -108,12 +117,13 @@ public class SubscriptionLedger implements InitializingBean {
                 LEFT JOIN LATERAL (SELECT * FROM subscription_runtime.contract WHERE institution_id=s.institution_id
                     AND provider_mode=:mode ORDER BY created_at DESC LIMIT 1) c ON true
                 WHERE s.institution_id=:school
-                """.formatted(COLUMNS, PAID.formatted("s.institution_id")))
+                """.formatted(COLUMNS, COURTESY.formatted("s.institution_id"), PAID.formatted("s.institution_id")))
                 .param("school", school).param("mode", settings.mode().name()).query((rs, index) -> {
                     var trialStart = rs.getObject("trial_start", OffsetDateTime.class);
                     var trialEnd = rs.getObject("trial_end", OffsetDateTime.class);
                     var paidFrom = rs.getObject("starts_at", OffsetDateTime.class);
                     var paidUntil = rs.getObject("ends_at", OffsetDateTime.class);
+                    var courtesyUntil = rs.getObject("courtesy_until", OffsetDateTime.class);
                     boolean closing = rs.getObject("cancel_requested_at") != null;
                     boolean closed = rs.getObject("closed_at") != null;
                     boolean active = rs.getBoolean("active");
@@ -128,14 +138,14 @@ public class SubscriptionLedger implements InitializingBean {
                             : "pending".equals(provider) ? "CHECKOUT_PENDING"
                             : rs.getObject("sent_at") != null ? "VERIFYING"
                             : "EXPIRED";
-                    String checkout = "pending".equals(provider) && representative && active && !closing && rs.getLong("actor_id") == actor
+                    String checkout = settings.paymentsEnabled() && "pending".equals(provider) && representative && active && !closing && rs.getLong("actor_id") == actor
                             ? rs.getString("checkout_url") : null;
-                    boolean canContract = representative && active && trialStart != null && !trial && !rs.getBoolean("prepaid")
+                    boolean canContract = settings.paymentsEnabled() && representative && active && trialStart != null && !trial && !rs.getBoolean("prepaid")
                             && (closed || !closing && (rs.getObject("ref") == null || rs.getLong("actor_id") == actor
                                 && (provider == null || "pending".equals(provider))));
                     return new Overview(settings.mode().name(), school, rs.getString("name"), active, canContract,
-                            representative && !closed && !closing && rs.getObject("ref") != null, plan(rs), rs.getInt("seats"),
-                            rs.getLong("used_bytes"), status, trialStart, trialEnd, paidFrom, paidUntil,
+                            settings.paymentsEnabled() && representative && !closed && !closing && rs.getObject("ref") != null, plan(rs), rs.getInt("seats"),
+                            rs.getLong("used_bytes"), status, trialStart, trialEnd, courtesyUntil, paidFrom, paidUntil,
                             closing || closed ? null : rs.getObject("next_charge", OffsetDateTime.class), checkout);
                 }).single();
     }
@@ -378,8 +388,8 @@ public class SubscriptionLedger implements InitializingBean {
         return sql.sql("""
                 SELECT EXISTS(SELECT 1 FROM subscription_runtime.school s WHERE s.institution_id=:school
                     AND (s.trial_end IS NULL OR s.trial_end<=statement_timestamp())
-                    AND NOT EXISTS (%s))
-                """.formatted(PAID.formatted("s.institution_id")))
+                    AND (%s) IS NULL AND NOT EXISTS (%s))
+                """.formatted(COURTESY.formatted("s.institution_id"), PAID.formatted("s.institution_id")))
                 .param("school", school).param("mode", settings.mode().name()).query(Boolean.class).single();
     }
 
@@ -429,6 +439,101 @@ public class SubscriptionLedger implements InitializingBean {
     private void lock(long school) {
         sql.sql("SELECT pg_advisory_xact_lock(evaluation_runtime.institution_lock(:school))")
                 .param("school", school).query((rs, n) -> true).single();
+    }
+
+    List<Courtesy> courtesies(long school, long before) {
+        return sql.sql("""
+                SELECT id,grant_id,actor_id,action,starts_at,ends_at,reason,recorded_at
+                FROM subscription_runtime.courtesy WHERE institution_id=:school AND id<:before
+                ORDER BY id DESC LIMIT 21
+                """).param("school", school).param("before", before).query(Courtesy.class).list();
+    }
+
+    @Transactional
+    public Courtesy courtesy(long school, long operator, CourtesyCommand command) {
+        enabled();
+        lock(school);
+        if (!sql.sql("""
+                SELECT EXISTS (SELECT 1 FROM administration_runtime.platform_authority p
+                    JOIN public.user_accounts u ON u.id=p.account_id
+                    WHERE u.id=:actor AND u.active AND u.role='ADMINISTRADOR')
+                """).param("actor", operator).query(Boolean.class).single()) {
+            throw error(HttpStatus.FORBIDDEN, "Se requiere un operador de plataforma.");
+        }
+        if (command.operationId() == null || command.action() == null || command.reason() == null
+                || command.reason().isBlank() || command.reason().length() > 500) {
+            throw error(HttpStatus.BAD_REQUEST, "Indica una operación y el motivo de la cortesía.");
+        }
+        String action = command.action();
+        boolean grant = action.equals("GRANT");
+        boolean withdraw = action.equals("WITHDRAW");
+        if ((!grant && !withdraw && !action.equals("EXTEND")) || grant != (command.grantId() == null)
+                || grant != (command.startsAt() != null) || withdraw && command.endsAt() != null
+                || action.equals("EXTEND") && command.endsAt() == null) {
+            throw error(HttpStatus.BAD_REQUEST, "Los datos de la cortesía no corresponden a la operación.");
+        }
+        sql.sql("SELECT pg_advisory_xact_lock(hashtextextended('chemical-lab/courtesy/'||CAST(:operation AS text),0))")
+                .param("operation", command.operationId()).query((rs, n) -> true).single();
+        UUID grantId = grant ? command.operationId() : command.grantId();
+        String reason = command.reason().strip();
+        var ends = command.endsAt();
+        if (grant && ends == null) {
+            var lima = java.time.ZoneId.of("America/Lima");
+            ends = command.startsAt().atZoneSameInstant(lima).plusMonths(1).toOffsetDateTime();
+        }
+        var replay = sql.sql("""
+                SELECT id,grant_id,actor_id,action,starts_at,ends_at,reason,recorded_at,
+                  institution_id=:school AND actor_id=:actor AND grant_id=:grant AND action=:action
+                  AND reason=:reason
+                  AND (NOT :granting OR starts_at=CAST(:starts AS timestamptz))
+                  AND (CAST(:ends AS timestamptz) IS NULL OR ends_at=CAST(:ends AS timestamptz)) matches
+                FROM subscription_runtime.courtesy WHERE operation_id=:operation
+                """).param("school", school).param("actor", operator).param("grant", grantId)
+                .param("action", action).param("reason", reason).param("granting", grant)
+                .param("starts", command.startsAt(), java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("ends", ends, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("operation", command.operationId()).query((rs, n) -> {
+                    if (!rs.getBoolean("matches")) throw error(HttpStatus.CONFLICT, "La operación ya fue usada.");
+                    return new Courtesy(rs.getLong("id"), rs.getObject("grant_id", UUID.class), rs.getLong("actor_id"),
+                            rs.getString("action"), rs.getObject("starts_at", OffsetDateTime.class),
+                            rs.getObject("ends_at", OffsetDateTime.class), rs.getString("reason"),
+                            rs.getObject("recorded_at", OffsetDateTime.class));
+                }).optional();
+        if (replay.isPresent()) return replay.get();
+        if (!sql.sql("SELECT EXISTS(SELECT 1 FROM subscription_runtime.school WHERE institution_id=:school)")
+                .param("school", school).query(Boolean.class).single()) {
+            throw error(HttpStatus.CONFLICT, "Verifica el colegio antes de conceder una cortesía.");
+        }
+        var starts = command.startsAt();
+        if (!grant) {
+            var current = sql.sql("""
+                    SELECT id,grant_id,actor_id,action,starts_at,ends_at,reason,recorded_at
+                    FROM subscription_runtime.current_courtesy
+                    WHERE institution_id=:school AND grant_id=:grant AND action<>'WITHDRAW'
+                      AND ends_at>statement_timestamp()
+                    """).param("school", school).param("grant", grantId).query(Courtesy.class).optional()
+                    .orElseThrow(() -> error(HttpStatus.CONFLICT, "La cortesía ya venció o fue retirada."));
+            starts = current.startsAt();
+            if (withdraw) ends = current.endsAt();
+            else if (!ends.isAfter(current.endsAt())) throw error(HttpStatus.BAD_REQUEST, "Indica un vencimiento posterior.");
+        }
+        if (!ends.isAfter(starts) || !ends.isAfter(OffsetDateTime.now())) {
+            throw error(HttpStatus.BAD_REQUEST, "Indica un vencimiento futuro y posterior al inicio.");
+        }
+        var result = sql.sql("""
+                INSERT INTO subscription_runtime.courtesy(operation_id,grant_id,institution_id,actor_id,action,
+                    starts_at,ends_at,reason)
+                VALUES (:operation,:grant,:school,:actor,:action,:starts,:ends,:reason)
+                RETURNING id,grant_id,actor_id,action,starts_at,ends_at,reason,recorded_at
+                """).param("operation", command.operationId()).param("grant", grantId).param("school", school)
+                .param("actor", operator).param("action", action).param("starts", starts).param("ends", ends)
+                .param("reason", reason).query(Courtesy.class).single();
+        audit(school, operator, null, "COURTESY_" + action, Long.toString(result.id()));
+        return result;
+    }
+
+    void paymentsEnabled() {
+        if (!settings.paymentsEnabled()) throw error(HttpStatus.NOT_FOUND, "Cobros deshabilitados.");
     }
 
     void enabled() {
