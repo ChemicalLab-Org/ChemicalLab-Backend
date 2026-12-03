@@ -61,6 +61,7 @@ public class AgreementService {
                 JOIN agreement_runtime.versions signed ON signed.id = d.version_id
                 WHERE d.series_id = s.id AND d.subject_id IS NOT DISTINCT FROM target.subject_id
                   AND signed.renewal = v.renewal AND (s.kind <> 'NOTICE' OR signed.id = v.id)
+                  AND (s.authority <> 'INSTITUTION' OR grant_row.id IS NULL OR d.actor_id = :actor)
                 ORDER BY d.id DESC LIMIT 1
             ) latest ON true
             """;
@@ -203,7 +204,11 @@ public class AgreementService {
                         SELECT 1 FROM agreement_runtime.decisions d
                         JOIN agreement_runtime.versions signed ON signed.id = d.version_id
                         WHERE d.series_id = s.id AND signed.renewal = v.renewal AND d.action = 'ACCEPT'
-                          AND d.subject_id IS NOT DISTINCT FROM CASE WHEN s.authority = 'INSTITUTION' THEN NULL ELSE :actor END)
+                          AND d.subject_id IS NOT DISTINCT FROM CASE WHEN s.authority = 'INSTITUTION' THEN NULL ELSE :actor END
+                          AND (s.authority <> 'INSTITUTION' OR d.actor_id = :actor OR NOT EXISTS (
+                              SELECT 1 FROM agreement_runtime.current_authorities a
+                              WHERE a.series_id=s.id AND a.actor_id=:actor AND a.authority='INSTITUTION'
+                          )))
                     ORDER BY s.institution_id NULLS FIRST LIMIT 1
                 """).param("actor", actor).param("institution", institution, java.sql.Types.BIGINT)
                 .query((rs, n) -> PendingScope.valueOf(rs.getString(1))).optional().orElse(null);

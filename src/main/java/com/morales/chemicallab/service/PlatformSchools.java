@@ -61,14 +61,15 @@ public class PlatformSchools {
                                @Email @Size(max=254) String email, boolean verified) {}
     public record Issued(long institutionId, String username, String temporaryPassword) {}
     public record Verification(@NotNull UUID operationId, boolean confirmed, OffsetDateTime validUntil) {}
-    public record Delivery(@NotNull UUID operationId, boolean recovery) {}
+    public record Delivery(@NotNull UUID operationId, boolean recovery, boolean support) {}
     public record Designation(long membershipId) {}
     public record Recovery(@NotNull UUID operationId, @NotBlank @Size(max=500) String reason, boolean confirmed) {}
     public record Rename(@NotBlank @Size(max=200) String name) {}
     public record Document(UUID id, String filename, OffsetDateTime createdAt, long size) {}
     public record CourtesySchool(long id, String name, String administrativeStatus) {}
     public record Download(String filename, byte[] data) {}
-    public record Administrator(long membershipId, String name, String username, boolean principal, boolean schoolAdministrator) {}
+    public record Administrator(long membershipId, String name, String username, boolean principal,
+                                boolean schoolAdministrator, List<String> roles, boolean canDesignate) {}
     public record Detail(Map<String,Object> school, List<Administrator> administrators, List<Document> documents,
                          long teachers, long students) {}
 
@@ -102,16 +103,23 @@ public class PlatformSchools {
                     .orElseThrow(InstitutionalAdministration::denied);
             annotate(institution);
             var administrators = jdbc.query("""
-                select m.id, coalesce(n.display_name,u.username),u.username,
+                select m.id, coalesce(n.display_name,nullif(concat_ws(' ',tprofile.names,tprofile.last_names),''),u.username),u.username,
                        exists(select 1 from administration_runtime.principals p where p.membership_id=m.id),
-                       bool_or(g.role='ADMIN_INSTITUCION')
+                       bool_or(g.role='ADMIN_INSTITUCION'), string_agg(distinct g.role,',' order by g.role),
+                       u.role='INSTITUCIONAL' and not exists(select 1 from evaluation_runtime.memberships other
+                         where other.account_id=m.account_id and other.institution_id<>m.institution_id
+                           and (other.valid_until is null or other.valid_until>statement_timestamp()))
                 from evaluation_runtime.memberships m join user_accounts u on u.id=m.account_id
                 join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
                 left join administration_runtime.member_names n on n.membership_id=m.id
+                left join teacher_profiles tprofile on tprofile.user_id=u.id and u.role='DOCENTE'
                 cross join (select statement_timestamp() at) t
                 where m.institution_id=? and g.role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS','COORDINADOR_ACADEMICO') and
-                """ + EvaluationRuntime.ROLE + " group by m.id,n.display_name,u.username order by 2,3",
-                (rs,n) -> new Administrator(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getBoolean(4),rs.getBoolean(5)), school);
+                """ + EvaluationRuntime.ROLE + """
+                group by m.id,n.display_name,tprofile.names,tprofile.last_names,u.username,u.role order by 2,3
+                """,
+                (rs,n) -> new Administrator(rs.getLong(1),rs.getString(2),rs.getString(3),
+                    rs.getBoolean(4),rs.getBoolean(5),List.of(rs.getString(6).split(",")),rs.getBoolean(7)), school);
             var documents = jdbc.query("""
                 select id,filename,created_at,octet_length(bytes) from administration_runtime.private_school_documents
                 where institution_id=? order by created_at desc,id desc
@@ -168,6 +176,7 @@ public class PlatformSchools {
     }
 
     private Issued readDelivery(SessionPrincipal actor, Delivery command, boolean reveal) {
+        if (command.support()) return readSupportDelivery(actor, command.operationId(), reveal);
         String kind = command.recovery() ? "recovery" : "registration";
         // The status check waits for the issuing operation without acquiring school or account locks.
         if (!reveal) operationLock(kind, command.operationId());
@@ -193,6 +202,35 @@ public class PlatformSchools {
         return reveal ? new Issued(school,user.getUsername(),temporary) : null;
     }
 
+    Issued readSupportDelivery(SessionPrincipal actor, UUID operation, boolean reveal) {
+        requireSupport();
+        if (!reveal) operationLock("support", operation);
+        var receipt = jdbc.queryForList("""
+            select institution_id,membership_id from administration_runtime.support_operations
+            where operation_id=? and actor_id=? and action='CREATE'
+            """, operation, actor.userId()).stream().findFirst()
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No hay una entrega pendiente."));
+        long school = ((Number)receipt.get("institution_id")).longValue();
+        long membership = ((Number)receipt.get("membership_id")).longValue();
+        if (reveal) admin.lock(school, false);
+        long account = admin.id("""
+            select m.account_id from evaluation_runtime.memberships m join user_accounts u on u.id=m.account_id
+            where m.institution_id=? and m.id=? and m.active and m.valid_from<=statement_timestamp()
+              and (m.valid_until is null or m.valid_until>statement_timestamp()) and u.role='INSTITUCIONAL'
+            """, school, membership);
+        var user = accounts.findById(account).orElseThrow(InstitutionalAdministration::denied);
+        if (reveal) sessions.lock(user);
+        String password = temporary("support", actor, school, operation);
+        if (!Boolean.TRUE.equals(user.getActive()) || !Boolean.TRUE.equals(user.getTemporaryPassword())
+                || !passwords.matches(password, user.getPassword())) throw changedOperation();
+        return reveal ? new Issued(school, user.getUsername(), password) : null;
+    }
+
+    void requireSupport() {
+        if (!contract.supportInstalled()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                "La gestión de usuarios de plataforma aún no está instalada.");
+    }
+
     public void rename(SessionPrincipal actor, long school, Rename command) {
         platform(actor, () -> {
             admin.lock(school, true);
@@ -212,7 +250,12 @@ public class PlatformSchools {
                   join user_accounts u on u.id=m.account_id
                   join evaluation_runtime.roles g on g.membership_id=m.id
                   cross join (select statement_timestamp() at) t
-                  where m.institution_id=? and m.id=? and g.role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS','COORDINADOR_ACADEMICO') and
+                  where m.institution_id=? and m.id=? and u.role='INSTITUCIONAL'
+                    and g.role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS','COORDINADOR_ACADEMICO')
+                    and not exists(select 1 from evaluation_runtime.memberships other
+                      where other.account_id=m.account_id and other.institution_id<>m.institution_id
+                        and (other.valid_until is null or other.valid_until>statement_timestamp()))
+                    and
                 """ + EvaluationRuntime.ROLE + ")", school, membership)) throw denied();
             var current = principals(school);
             if (!current.isEmpty() && current.get(0).membershipId() == membership) return null;
@@ -373,17 +416,23 @@ public class PlatformSchools {
 
     public Page users(SessionPrincipal actor, String query, String school, long after, int limit) {
         return platform(actor, () -> admin.page("""
-            select m.id, i.name school, coalesce(n.display_name,u.username) name,u.username,
+            select m.id, i.id institution_id, i.name school,
+              coalesce(n.display_name,nullif(concat_ws(' ',t.names,t.last_names,s.names,s.last_names),''),u.username) name,u.username,
               (%s) can_recover,
               u.active account_active, m.active and m.valid_from<=statement_timestamp()
                 and (m.valid_until is null or m.valid_until>statement_timestamp()) membership_active,
+              m.valid_from<=statement_timestamp() and (m.valid_until is null or m.valid_until>statement_timestamp()) membership_current,
+              u.role<>'ADMINISTRADOR' and not exists(select 1 from administration_runtime.platform_authority a
+                where a.account_id=u.id) can_manage,
+              exists(select 1 from administration_runtime.principals p where p.institution_id=m.institution_id
+                and p.membership_id=m.id) principal,
               coalesce((select string_agg(g.role,', ' order by g.role) from evaluation_runtime.roles g
                 where g.membership_id=m.id and g.revoked_at is null and g.valid_from<=statement_timestamp()
-                  and (g.valid_until is null or g.valid_until>statement_timestamp())
-                  and u.active and m.active and m.valid_from<=statement_timestamp()
-                  and (m.valid_until is null or m.valid_until>statement_timestamp())), '') roles
+                  and (g.valid_until is null or g.valid_until>statement_timestamp())), '') roles
             from evaluation_runtime.memberships m join evaluation_runtime.institutions i on i.id=m.institution_id
             join user_accounts u on u.id=m.account_id left join administration_runtime.member_names n on n.membership_id=m.id
+            left join teacher_profiles t on t.user_id=u.id and u.role='DOCENTE'
+            left join student_profiles s on s.user_id=u.id and u.role='ESTUDIANTE'
             where strpos(lower(concat_ws(' ',u.username,n.display_name)),?)>0
               and strpos(lower(i.name),?)>0 and m.id>?
             """.formatted(RECOVERABLE_PRINCIPAL), after, limit, "id", search(query),search(school)));
@@ -451,7 +500,7 @@ public class PlatformSchools {
         admin.evidence(actor, school, "PRINCIPAL_DESIGNATED", "InstitutionMembership", membership, membership);
     }
 
-    private <T> T platform(SessionPrincipal actor, Supplier<T> work) {
+    <T> T platform(SessionPrincipal actor, Supplier<T> work) {
         return admin.available(actor, () -> admin.platformOnly(actor, () -> {
             if (!contract.coordinated()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "La administración coordinada aún no está instalada.");
@@ -459,12 +508,12 @@ public class PlatformSchools {
         }));
     }
 
-    private void operationLock(String kind, UUID operation) {
+    void operationLock(String kind, UUID operation) {
         jdbc.queryForObject("select pg_advisory_xact_lock(hashtextextended(?,0))",
                 Object.class, "chemical-lab/platform/" + kind + "/" + operation);
     }
 
-    private String temporary(String kind, SessionPrincipal actor, long school, UUID operation) {
+    String temporary(String kind, SessionPrincipal actor, long school, UUID operation) {
         try {
             var mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(serverKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
@@ -487,11 +536,11 @@ public class PlatformSchools {
         return "REV-" + operation.toString().toUpperCase(Locale.ROOT);
     }
 
-    private static String search(String value) {
+    static String search(String value) {
         return value == null || value.isBlank() ? "" : label(value, 120).toLowerCase(Locale.ROOT);
     }
 
-    private static ResponseStatusException changedOperation() {
+    static ResponseStatusException changedOperation() {
         return conflict("La operación ya se usó o la contraseña temporal cambió.");
     }
 }

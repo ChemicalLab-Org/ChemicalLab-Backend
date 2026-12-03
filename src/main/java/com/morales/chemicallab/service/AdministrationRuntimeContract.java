@@ -15,6 +15,11 @@ public class AdministrationRuntimeContract {
                 "select to_regclass('administration_runtime.principals') is not null", Boolean.class));
     }
 
+    public boolean supportInstalled() {
+        return Boolean.TRUE.equals(jdbc.queryForObject(
+                "select to_regclass('administration_runtime.support_operations') is not null", Boolean.class));
+    }
+
     public boolean installed() {
         Boolean state = installed;
         if (state != null) return state;

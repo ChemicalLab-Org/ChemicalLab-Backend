@@ -396,6 +396,12 @@ public class InstitutionalAdministration {
         scoped(actor, institution, true, Capability.USERS, admin -> {
             require(ACADEMIC + "memberships", institution, membership);
             restrictMember(institution,membership,admin);
+            changeMembershipState(actor, institution, membership, state);
+            return null;
+        });
+    }
+
+    void changeMembershipState(SessionPrincipal actor, long institution, long membership, MemberState state) {
             if (state != MemberState.RESUME) retainAdministrator(institution, membership);
             String update = switch (state) {
                 case SUSPEND -> "set active=false where active and (valid_until is null or valid_until>statement_timestamp())";
@@ -416,8 +422,6 @@ public class InstitutionalAdministration {
                 }
             }
             evidence(actor, institution, "MEMBERSHIP_" + state.name(), "InstitutionMembership", membership, membership);
-            return null;
-        });
     }
 
     public long role(SessionPrincipal actor, long institution, long membership, MemberRole role) {
@@ -460,6 +464,12 @@ public class InstitutionalAdministration {
                 restrictMember(institution,membership,admin);
                 retainAdministrator(institution, membership);
             }
+            revokeGrantedRole(actor, institution, membership, role);
+            return null;
+        });
+    }
+
+    void revokeGrantedRole(SessionPrincipal actor, long institution, long membership, MemberRole role) {
             long grant = id("""
                 update evaluation_runtime.roles set revoked_at=statement_timestamp()
                 where membership_id=? and institution_id=? and role=? and revoked_at is null returning id
@@ -467,8 +477,6 @@ public class InstitutionalAdministration {
             if (role == MemberRole.DOCENTE) endMembershipRelations(institution, membership, "teaching");
             if (role == MemberRole.ESTUDIANTE) endMembershipRelations(institution, membership, "enrollments");
             evidence(actor, institution, "ROLE_REVOKED_" + role.name(), "MembershipRoleGrant", grant, membership);
-            return null;
-        });
     }
 
     private void retainAdministrator(long institution, long membership) {
@@ -524,7 +532,7 @@ public class InstitutionalAdministration {
         return scoped(actor, institution, true, Capability.ACADEMIC, admin -> insertEpisode(actor, institution, request, faculty));
     }
 
-    private long insertEpisode(SessionPrincipal actor, long institution, NewEpisode request, Teaching faculty) {
+    long insertEpisode(SessionPrincipal actor, long institution, NewEpisode request, Teaching faculty) {
         long membership = request.membershipId();
         long clazz = request.classId();
         String table = faculty == null ? "enrollments" : "teaching";

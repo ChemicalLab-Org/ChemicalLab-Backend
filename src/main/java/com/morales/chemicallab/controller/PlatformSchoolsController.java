@@ -3,6 +3,7 @@ package com.morales.chemicallab.controller;
 import com.morales.chemicallab.security.SessionPrincipal;
 import com.morales.chemicallab.service.PlatformSchools;
 import com.morales.chemicallab.service.PlatformSchools.*;
+import com.morales.chemicallab.service.PlatformUserSupport;
 import com.morales.chemicallab.service.InstitutionalAdministration.Page;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -24,6 +25,45 @@ import java.util.UUID;
 class PlatformSchoolsController {
     private static final String SCHOOLS = "/schools/v1";
     private final PlatformSchools schools;
+    private final PlatformUserSupport support;
+    private static final String SUPPORT = "/users/v1/support";
+
+    @GetMapping(SUPPORT)
+    ResponseEntity<PlatformUserSupport.Availability> supportAvailable(@AuthenticationPrincipal SessionPrincipal actor) {
+        return fresh(support.availability(actor));
+    }
+
+    @GetMapping(SUPPORT + "/schools")
+    ResponseEntity<java.util.List<CourtesySchool>> supportSchools(@AuthenticationPrincipal SessionPrincipal actor,
+            @RequestParam(defaultValue="") String search) {
+        return fresh(support.schools(actor, search));
+    }
+
+    @GetMapping(SUPPORT + "/schools/{school}/sections")
+    ResponseEntity<java.util.List<PlatformUserSupport.Section>> supportSections(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school) {
+        return fresh(support.sections(actor, school));
+    }
+
+    @PostMapping(SUPPORT + "/schools/{school}/members")
+    ResponseEntity<Issued> createMember(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @Valid @RequestBody PlatformUserSupport.Create command) {
+        return fresh(support.create(actor, school, command));
+    }
+
+    @PatchMapping(SUPPORT + "/schools/{school}/members/{member}")
+    ResponseEntity<Void> editMember(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @PathVariable long member, @Valid @RequestBody PlatformUserSupport.Edit command) {
+        support.edit(actor, school, member, command);
+        return done();
+    }
+
+    @PatchMapping(SUPPORT + "/schools/{school}/members/{member}/state")
+    ResponseEntity<Void> memberState(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
+            @PathVariable long member, @Valid @RequestBody PlatformUserSupport.State command) {
+        support.state(actor, school, member, command);
+        return done();
+    }
 
     @GetMapping(SCHOOLS)
     ResponseEntity<Page> schools(@AuthenticationPrincipal SessionPrincipal actor,

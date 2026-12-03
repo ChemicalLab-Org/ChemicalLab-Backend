@@ -67,6 +67,8 @@ Fuentes oficiales de Mercado Pago Perú. [Suscripción con pago pendiente](https
 
 Con el backend detenido, respalda PostgreSQL en formato personalizado y verifica el catálogo de restauración. Aplica `administration-v3.sql` después de `administration-v2.sql`, `agreements-v2.sql` y `subscriptions-v2.sql`. El archivo es transaccional y se aplica una sola vez. El entorno de pruebas puede usar una copia descartable del esquema.
 
+Aplica `administration-v4.sql` después de `administration-v3.sql` para habilitar el soporte de usuarios desde la plataforma. La migración agrega el historial de operaciones de soporte sin modificar las cuentas, las pertenencias ni los registros históricos existentes.
+
 El alta conjunta utiliza una sola transacción para colegio, cuota, contrato disponible, cuenta, pertenencia, principal, revisión y respaldo opcional. Los recibos de emisión se limitan al operador que inició la operación y comprueban que la contraseña temporal siga vigente. Su reproducción depende de la clave de la instalación. El respaldo de PostgreSQL incluye los PDFs privados y sus relaciones. Mantén los respaldos y los textos legales locales en almacenamiento privado.
 
 Designa explícitamente al principal de los colegios existentes y verifica su representación desde la ficha. La designación por sí sola no crea una aceptación. Una revisión favorable sin vencimiento se mantiene hasta revocación por sustitución. Una fecha real, cuando corresponde, limita ambas facultades. Las decisiones históricas, el comienzo de la prueba y sus límites permanecen en sus registros originales.
