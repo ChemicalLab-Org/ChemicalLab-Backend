@@ -116,15 +116,6 @@ public class InstitutionalAdministration {
                 admin -> provision(actor,institution,0,MemberRole.ESTUDIANTE,input));
     }
 
-    public AccountReceipt createDelegate(SessionPrincipal actor, long institution, MemberRole role, AccountCommand input) {
-        return scoped(actor,institution,true,Capability.ROLES,principal -> {
-            if (!contract.coordinated() || (role!=MemberRole.GESTOR_USUARIOS && role!=MemberRole.COORDINADOR_ACADEMICO)) {
-                throw denied();
-            }
-            return provision(actor,institution,0,role,input);
-        });
-    }
-
     public record RosterSummary(long students, long createdEvaluations, long openEvaluations) {}
 
     public RosterSummary rosterSummary(SessionPrincipal actor, long institution, long clazz) {
@@ -178,9 +169,7 @@ public class InstitutionalAdministration {
                 return new AccountReceipt(rs.getLong("membership_id"), rs.getString("username"));
             }, input.operationId());
         if (!rows.isEmpty()) return rows.get(0);
-        if (role == MemberRole.ADMIN_INSTITUCION) {
-            requireFirstAdministrator(institution);
-        } else if (subscriptions.blocked(institution)) {
+        if (role != MemberRole.ADMIN_INSTITUCION && subscriptions.blocked(institution)) {
             throw new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "La vigencia institucional terminó.");
         }
         var created = createMember(actor, institution, new NewAccount(input.username(), input.displayName()),
@@ -223,7 +212,7 @@ public class InstitutionalAdministration {
                 left join administration_runtime.principals p on p.institution_id=i.id
                 cross join (select statement_timestamp() at) t
                 where m.account_id=? and m.institution_id=i.id and (%s) and (
-                  (g.role='ADMIN_INSTITUCION' and (p.membership_id is null or p.membership_id=m.id))
+                  g.role='ADMIN_INSTITUCION'
                   or g.role in ('GESTOR_USUARIOS','COORDINADOR_ACADEMICO'))) and i.id>?
                 """.formatted(EvaluationRuntime.ROLE,EvaluationRuntime.ROLE),after,limit,"id",actor.userId(),actor.userId())
             : page("""
@@ -331,6 +320,9 @@ public class InstitutionalAdministration {
     public AccountReceipt issueFirstAdmin(SessionPrincipal actor, long institution, AccountCommand input) {
         return available(actor, () -> platformOnly(actor, () -> {
             lock(institution, true);
+            if (!exists("select exists(select 1 from administration_runtime.provision_receipts where operation_id=?)", input.operationId())) {
+                requireFirstAdministrator(institution);
+            }
             var receipt = provision(actor, institution, 0, MemberRole.ADMIN_INSTITUCION, input);
             designateFirstLegacy(actor, institution, receipt.membershipId());
             return receipt;
@@ -476,9 +468,7 @@ public class InstitutionalAdministration {
 
     public long role(SessionPrincipal actor, long institution, long membership, MemberRole role) {
         return scoped(actor, institution, true, Capability.ROLES, admin -> {
-            if (contract.coordinated() && role==MemberRole.ADMIN_INSTITUCION && exists("""
-                select exists(select 1 from administration_runtime.principals where institution_id=?)
-                """,institution)) throw denied();
+            if (role != MemberRole.DOCENTE && role != MemberRole.ESTUDIANTE) throw denied();
             if (contract.coordinated()) restrictMember(institution, membership, admin);
             return grantRole(actor, institution, membership, role);
         });
@@ -513,7 +503,7 @@ public class InstitutionalAdministration {
             require(ACADEMIC + "memberships", institution, membership);
             if (contract.coordinated()) restrictMember(institution,membership,admin);
             if (role == MemberRole.ADMIN_INSTITUCION) {
-                retainAdministrator(institution, membership);
+                throw denied();
             }
             revokeGrantedRole(actor, institution, membership, role);
             return null;
@@ -678,12 +668,11 @@ public class InstitutionalAdministration {
                 left join administration_runtime.principals p on p.institution_id=i.id
                 cross join (select statement_timestamp() at) t
                 where m.account_id=? and m.institution_id=? and %s and (
-                  (g.role='ADMIN_INSTITUCION' and p.membership_id is null)
-                  or (g.role='ADMIN_INSTITUCION' and p.membership_id=m.id and ? in ('GENERAL','USERS','ROLES'))
+                  g.role='ADMIN_INSTITUCION'
                   or (g.role='GESTOR_USUARIOS' and ? in ('GENERAL','USERS'))
                   or (g.role='COORDINADOR_ACADEMICO' and ? in ('GENERAL','ACADEMIC'))
                 ) limit 1
-                """.formatted(EvaluationRuntime.ROLE),actor.userId(),institution,capability.name(),capability.name(),capability.name());
+                """.formatted(EvaluationRuntime.ROLE),actor.userId(),institution,capability.name(),capability.name());
             return work.apply(member);
         });
     }
@@ -697,6 +686,9 @@ public class InstitutionalAdministration {
             """;
         if (!contract.coordinated()) return ordinary;
         return ordinary + """
+            and not exists(select 1 from evaluation_runtime.roles g where g.institution_id=m.institution_id
+                and g.membership_id=m.id and g.role='ADMIN_INSTITUCION' and g.revoked_at is null
+                and (g.valid_until is null or g.valid_until>statement_timestamp()))
             and not exists(select 1 from administration_runtime.principals p
                            where p.institution_id=m.institution_id and p.membership_id=m.id)
             and (not exists(select 1 from evaluation_runtime.roles privileged
@@ -723,12 +715,9 @@ public class InstitutionalAdministration {
         return scoped(actor,institution,false,member -> {
             if (!contract.coordinated()) return new Permissions(true,true,true,true);
             return jdbc.queryForObject("""
-                select (p.membership_id=m.id or p.membership_id is null and bool_or(g.role='ADMIN_INSTITUCION')
-                          or bool_or(g.role='GESTOR_USUARIOS')) is true,
-                       (p.membership_id is null and bool_or(g.role='ADMIN_INSTITUCION')
-                          or bool_or(g.role='COORDINADOR_ACADEMICO')),
-                       (p.membership_id=m.id or p.membership_id is null and bool_or(g.role='ADMIN_INSTITUCION')) is true,
-                       (p.membership_id is null and bool_or(g.role='ADMIN_INSTITUCION'))
+                select bool_or(g.role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS')),
+                       bool_or(g.role in ('ADMIN_INSTITUCION','COORDINADOR_ACADEMICO')),
+                       bool_or(g.role='ADMIN_INSTITUCION'), bool_or(g.role='ADMIN_INSTITUCION')
                 from evaluation_runtime.memberships m join user_accounts u on u.id=m.account_id
                 join evaluation_runtime.roles g on g.membership_id=m.id
                 left join administration_runtime.principals p on p.institution_id=m.institution_id

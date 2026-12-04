@@ -20,11 +20,11 @@ public class InstitutionalSupervision {
     private final InstitutionalAdministration administration;
 
     public Page users(SessionPrincipal actor, long institution, String role, boolean mine, long after, int limit) {
-        if (!List.of("", "DOCENTE", "ESTUDIANTE").contains(role)) throw InstitutionalAdministration.invalid("Función inválida.");
+        if (!List.of("", "ADMIN_INSTITUCION", "DOCENTE", "ESTUDIANTE").contains(role)) throw InstitutionalAdministration.invalid("Función inválida.");
         return administration.scoped(actor, institution, false, InstitutionalAdministration.Capability.USERS, admin ->
             administration.page("""
                 select m.id,coalesce(n.display_name,u.username) name,u.username,
-                       case when m.active then 'ACTIVE' else 'SUSPENDED' end state,grants.roles
+                       case when m.active then 'ACTIVE' else 'SUSPENDED' end state,grants.roles, (%1$s) can_manage
                 from evaluation_runtime.memberships m
                 join user_accounts u on u.id=m.account_id
                 left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
@@ -35,7 +35,11 @@ public class InstitutionalSupervision {
                       and (g.valid_until is null or g.valid_until>statement_timestamp())
                 ) grants
                 cross join (select ?::bigint id) acting_member
-                where m.institution_id=? and %s
+                where m.institution_id=? and ((%1$s) or
+                  (m.valid_until is null or m.valid_until>statement_timestamp()) and exists (
+                    select 1 from evaluation_runtime.roles ag where ag.membership_id=acting_member.id
+                      and ag.institution_id=m.institution_id and ag.role='ADMIN_INSTITUCION' and ag.revoked_at is null
+                      and ag.valid_from<=statement_timestamp() and (ag.valid_until is null or ag.valid_until>statement_timestamp())))
                   and (?='' or ?=any(string_to_array(grants.roles,',')))
                   and (not ? or exists(select 1 from administration_runtime.changes c
                        where c.institution_id=m.institution_id and c.subject_membership_id=m.id
@@ -112,25 +116,31 @@ public class InstitutionalSupervision {
             if (member != null) administration.require("evaluation_runtime.memberships", institution, member);
             var args = new ArrayList<Object>();
             var queries = new ArrayList<String>();
-            for (var source : List.of(
-                    new Source("evaluation_runtime.operations", "EVALUATIONS", "evaluation_id"),
-                    new Source("content_runtime.operations", "CONTENT", "resource_id"),
-                    new Source("board_runtime.operations", "BOARDS", "board_id"))) {
-                queries.add("""
-                    (select o.audit_id id,'%s' source,o.action,o.%s target_id,m.id actor_membership_id,
-                            null::bigint subject_membership_id,o.class_id,l.created_at
-                     from %s o join system_logs l on l.id=o.audit_id and l.actor_user_id=o.actor_id and l.outcome='SUCCESS'
-                     join evaluation_runtime.memberships m on m.institution_id=o.institution_id and m.account_id=o.actor_id
-                     where o.institution_id=? and o.audit_id<? %s order by o.audit_id desc limit ?)
-                    """.formatted(source.label(), source.target(), source.table(), member == null ? "" : "and m.id=?"));
-                eventArgs(args, institution, before, member, limit);
+            if (!includeAdministration) {
+                for (var source : List.of(
+                        new Source("evaluation_runtime.operations", "EVALUATIONS", "evaluation_id"),
+                        new Source("content_runtime.operations", "CONTENT", "resource_id"),
+                        new Source("board_runtime.operations", "BOARDS", "board_id"))) {
+                    queries.add("""
+                        (select o.audit_id id,'%s' source,o.action,o.%s target_id,m.id actor_membership_id,coalesce(n.display_name,u.username) actor_name,
+                                null::bigint subject_membership_id,o.class_id,l.created_at
+                         from %s o join system_logs l on l.id=o.audit_id and l.actor_user_id=o.actor_id and l.outcome='SUCCESS'
+                         join evaluation_runtime.memberships m on m.institution_id=o.institution_id and m.account_id=o.actor_id
+                         left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=o.institution_id
+                         left join user_accounts u on u.id=o.actor_id
+                         where o.institution_id=? and o.audit_id<? %s order by o.audit_id desc limit ?)
+                        """.formatted(source.label(), source.target(), source.table(), member == null ? "" : "and m.id=?"));
+                    eventArgs(args, institution, before, member, limit);
+                }
             }
             if (includeAdministration) {
                 queries.add("""
-                    (select o.audit_id id,'ADMINISTRATION' source,o.action,o.target_id,m.id actor_membership_id,
+                    (select o.audit_id id,'ADMINISTRATION' source,o.action,o.target_id,m.id actor_membership_id,coalesce(n.display_name,u.username) actor_name,
                             o.subject_membership_id,null::bigint class_id,l.created_at
                      from administration_runtime.changes o join system_logs l on l.id=o.audit_id
                      left join evaluation_runtime.memberships m on m.institution_id=o.institution_id and m.account_id=o.actor_id
+                     left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=o.institution_id
+                     left join user_accounts u on u.id=o.actor_id
                      where o.institution_id=? and o.audit_id<? %s order by o.audit_id desc limit ?)
                     """.formatted(member == null ? "" : "and (o.subject_membership_id=? or m.id=?)"));
                 args.add(institution);

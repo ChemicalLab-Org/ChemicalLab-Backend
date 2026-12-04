@@ -84,7 +84,7 @@ public class PlatformUserSupport {
 
     public PlatformSchools.Issued create(SessionPrincipal actor, long school, Create command) {
         return locked(actor, school, command.operationId(), () -> {
-            requireOrdinaryRole(command.role());
+            if (command.role() != MemberRole.ADMIN_INSTITUCION) requireAcademicRole(command.role());
             String reason = label(command.reason(), 500);
             String fingerprint = digest(command.username(), command.displayName(), command.email(),
                     command.role(), command.sectionId(), reason);
@@ -92,6 +92,10 @@ public class PlatformUserSupport {
                 return platform.readSupportDelivery(actor, command.operationId(), true);
             }
             requireAccess(school);
+            if (command.role() == MemberRole.ADMIN_INSTITUCION && !administration.exists(
+                    "select exists(select 1 from administration_runtime.principals where institution_id=?)", school)) {
+                throw conflict("Designa primero al administrador principal.");
+            }
             String password = platform.temporary("support", actor, school, command.operationId());
             var receipt = administration.provision(actor, school, 0, command.role(), new AccountCommand(
                     command.operationId(), command.username(), command.displayName(), command.email(), password));
@@ -112,7 +116,8 @@ public class PlatformUserSupport {
             Set<MemberRole> existing = roles(school, member);
             if (requested != null && !existing.equals(Set.copyOf(requested))) {
                 if (membership.protectedAdministrator() || !membership.active() || !membership.accountActive()) throw denied();
-                requested.forEach(PlatformUserSupport::requireOrdinaryRole);
+                var existingRoles = existing;
+                requested.stream().filter(role -> !existingRoles.contains(role)).forEach(PlatformUserSupport::requireAcademicRole);
                 requireAccess(school);
                 for (MemberRole role : existing) {
                     if (!requested.contains(role)) administration.revokeGrantedRole(actor, school, member, role);
@@ -203,8 +208,8 @@ public class PlatformUserSupport {
                 teacher ? Teaching.RESPONSABLE : null);
     }
 
-    private static void requireOrdinaryRole(MemberRole role) {
-        if (role == MemberRole.ADMIN_INSTITUCION) throw denied();
+    private static void requireAcademicRole(MemberRole role) {
+        if (role != MemberRole.DOCENTE && role != MemberRole.ESTUDIANTE) throw denied();
     }
 
     private String digest(Object... values) {

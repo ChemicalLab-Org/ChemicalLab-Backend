@@ -72,3 +72,32 @@ Aplica `administration-v4.sql` después de `administration-v3.sql` para habilita
 El alta conjunta utiliza una sola transacción para colegio, cuota, contrato disponible, cuenta, pertenencia, principal, revisión y respaldo opcional. Los recibos de emisión se limitan al operador que inició la operación y comprueban que la contraseña temporal siga vigente. Su reproducción depende de la clave de la instalación. El respaldo de PostgreSQL incluye los PDFs privados y sus relaciones. Mantén los respaldos y los textos legales locales en almacenamiento privado.
 
 Designa explícitamente al principal de los colegios existentes y verifica su representación desde la ficha. La designación por sí sola no crea una aceptación. Una revisión favorable sin vencimiento se mantiene hasta revocación por sustitución. Una fecha real, cuando corresponde, limita ambas facultades. Las decisiones históricas, el comienzo de la prueba y sus límites permanecen en sus registros originales.
+
+Aplica `administration-v5.sql` después de v4 en instalaciones coordinadas. Las vistas de representación requieren un principal designado incluso en colegios históricos. Se conservan las cuentas, los otorgamientos y las decisiones existentes. Para recuperar la gestión contractual de un colegio sin principal, la plataforma debe designarlo y verificar su representación.
+
+El administrador institucional opera usuarios, períodos, secciones, matrículas, asignaciones y biblioteca de su colegio. Plataforma puede crear un administrador adicional desde Usuarios indicando la solicitud del colegio en el motivo. El alta conserva al principal actual. Los gestores históricos mantienen gestión de usuarios ordinarios y los coordinadores históricos mantienen gestión académica. Ambas funciones tienen acceso al resumen de su colegio. Las altas nuevas ofrecen docente y alumno al colegio y también administrador institucional a plataforma.
+
+### Configuración en Mercado Pago Perú para el ensayo externo
+
+1. En **Tus integraciones**, abre una aplicación peruana para **Suscripciones**. ChemicalLab crea una suscripción mediante la API con pago pendiente, sin crear un plan en el panel. En **Detalles de la aplicación**, copia el ID numérico de aplicación. En **Credenciales → Prueba**, localiza el Access Token de prueba y el User ID de la cuenta de prueba que corresponda al vendedor. Antes de contratar, comprueba en el backend que el token corresponde a ese ID y que GET /users/me devuelve MPE y la etiqueta test_user. Si esa combinación falla, conserva este entorno con los cobros deshabilitados hasta aclararlo con Mercado Pago.
+2. En **Cuentas de prueba**, reutiliza un comprador peruano distinto del vendedor si ya existe. El checkout actual verifica un comprador de prueba concreto y requiere su ID y su correo de prueba. Si falta ese perfil, crea únicamente el comprador. Usa sus datos de acceso, código de verificación si se solicita y una tarjeta de prueba peruana en el checkout hospedado.
+3. Prepara una instancia aislada con datos ficticios, perfil dev, almacenamiento separado y una URL privada de retorno al panel /suscripcion-institucional que el navegador de prueba pueda abrir. Para las notificaciones, prepara un dominio con TLS válido y un proxy que enrute únicamente POST /api/subscriptions/v1/mercado-pago/webhook hacia ese backend. Conserva la consulta data.id, el cuerpo y los encabezados x-signature y x-request-id. Mantén el resto de la API, el frontend administrativo, 4207 y PostgreSQL fuera de la publicación.
+4. En **Webhooks → Configurar notificaciones → URL modo pruebas**, registra el destino HTTPS aprobado. Marca **Planes y suscripciones** y **Pagos**, guarda y copia la clave secreta generada. Prueba primero la entrega desde el simulador del panel y luego sigue un checkout de prueba hasta una factura con pago aprobado. Contrasta el importe, la moneda, la identidad y la vigencia en ChemicalLab con los registros del proveedor.
+
+Introduce los valores en el proceso del backend aislado. En PowerShell 7 puedes pegar los dos secretos en prompts enmascarados de la misma sesión que lanzará el backend. Así quedan fuera del historial de comandos y de los argumentos de Java.
+
+```powershell
+$env:APP_SUBSCRIPTIONS_MODE = 'MERCADO_PAGO_TEST'
+$env:APP_SUBSCRIPTIONS_ACCESS_ENABLED = 'true'
+$env:APP_SUBSCRIPTIONS_PAYMENTS_DISABLED = 'false'
+$env:APP_SUBSCRIPTIONS_APPLICATION_ID = Read-Host 'ID de aplicación'
+$env:APP_SUBSCRIPTIONS_SELLER_ID = Read-Host 'User ID del vendedor de prueba'
+$env:APP_SUBSCRIPTIONS_BUYER_ID = Read-Host 'User ID del comprador de prueba'
+$env:APP_SUBSCRIPTIONS_BUYER_EMAIL = Read-Host 'Correo del comprador de prueba'
+$env:APP_SUBSCRIPTIONS_RETURN_URL = Read-Host 'URL de retorno al panel de prueba'
+$env:APP_SUBSCRIPTIONS_TOKEN = Read-Host 'Access Token de prueba' -MaskInput
+$env:APP_SUBSCRIPTIONS_WEBHOOK_SECRET = Read-Host 'Clave de firma Webhooks' -MaskInput
+# Inicia el backend de prueba desde esta sesión, con su propia base de datos.
+```
+
+Documentación de Mercado Pago Perú. [Credenciales](https://www.mercadopago.com.pe/developers/es/docs/subscriptions/additional-content/your-integrations/credentials) · [Cuentas de prueba](https://www.mercadopago.com.pe/developers/es/docs/subscriptions/additional-content/your-integrations/test/accounts) · [Compra de prueba](https://www.mercadopago.com.pe/developers/es/docs/subscriptions/integration-test/payment-approval) · [Webhooks](https://www.mercadopago.com.pe/developers/es/docs/subscriptions/additional-content/your-integrations/notifications/webhooks).
