@@ -193,6 +193,42 @@ public class AuditLogService {
         return new AuditLogSummaryResponse(total, info, warning, error, auth, users, evaluations, concepts);
     }
 
+    public Page<AuditLogResponse> listTechnicalLogs(LogCategory category, LogEventType eventType, LogSeverity severity,
+            Role actorRole, String search, LocalDateTime from, LocalDateTime to, Pageable pageable) {
+        var filters = buildFilterSpecification(category,eventType,severity,actorRole,null,from,to).and(technical());
+        if (search!=null && !search.isBlank()) {
+            String filter = search.strip().toUpperCase(java.util.Locale.ROOT);
+            var matching = java.util.EnumSet.noneOf(LogEventType.class);
+            for (LogEventType event : LogEventType.values()) if (event.name().contains(filter)) matching.add(event);
+            filters = filters.and((root,query,cb) -> matching.isEmpty() ? cb.disjunction() : root.get("eventType").in(matching));
+        }
+        return systemLogRepository.findAll(filters,pageable).map(this::technicalResponse);
+    }
+
+    public AuditLogResponse getTechnicalLog(long id) {
+        return systemLogRepository.findOne(technical().and((root,query,cb) -> cb.equal(root.get("id"),id)))
+                .map(this::technicalResponse)
+                .orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.NOT_FOUND,"Registro técnico no disponible."));
+    }
+
+    public AuditLogSummaryResponse getTechnicalSummary() {
+        var visible = technical();
+        return new AuditLogSummaryResponse(systemLogRepository.count(visible),
+                countVisible(visible,"severity",LogSeverity.INFO),countVisible(visible,"severity",LogSeverity.WARNING),
+                countVisible(visible,"severity",LogSeverity.ERROR),countVisible(visible,"category",LogCategory.AUTH),0,0,0);
+    }
+
+    private Specification<SystemLog> technical() {
+        return legacyVisible().and((root,query,cb) -> root.get("category").in(LogCategory.AUTH,LogCategory.SYSTEM));
+    }
+
+    private AuditLogResponse technicalResponse(SystemLog row) {
+        return new AuditLogResponse(row.getId(),row.getEventType(),row.getCategory(),row.getSeverity(),
+                null,null,row.getActorRole(),null,null,null,null,null,null,row.getCreatedAt(),
+                "SUCCESS".equals(row.getOutcome()) ? "SUCCESS" : null,null,null);
+    }
+
     private Specification<SystemLog> legacyVisible() {
         if (!institutionalBoards.installed()) return Specification.unrestricted();
         return (root, query, cb) -> cb.and(cb.notEqual(root.get("category"), LogCategory.WHITEBOARD),

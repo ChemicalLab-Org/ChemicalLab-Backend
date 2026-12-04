@@ -56,7 +56,7 @@ class SubscriptionWorkflow {
 
     @Scheduled(fixedDelayString = "${app.subscriptions.work-delay-ms:60000}")
     void reconcile() {
-        if (!settings.enabled()) return;
+        if (!settings.paymentsEnabled()) return;
         for (int i = 0; i < 12; i++) {
             var batch = ledger.dueNotices();
             if (batch.isEmpty()) break;

@@ -23,6 +23,16 @@ public class FileValidationService {
             "png", "image/png", "jpg", "image/jpeg", "jpeg", "image/jpeg");
 
     public ValidatedFile material(MultipartFile file) { return upload(file, MATERIAL_BYTES, false); }
+    public ValidatedFile schoolDocument(MultipartFile file) {
+        String filename = file == null ? null : file.getOriginalFilename();
+        if (filename == null || filename.length() > 180 || !filename.equals(safeName(filename))
+                || !filename.toLowerCase(Locale.ROOT).endsWith(".pdf")
+                || !"application/pdf".equalsIgnoreCase(file.getContentType())) {
+            throw new IllegalArgumentException("Adjunta un PDF con un nombre de archivo válido.");
+        }
+        return material(file);
+    }
+
     public ValidatedFile snapshot(MultipartFile file) { return upload(file, SNAPSHOT_BYTES, true); }
 
     private ValidatedFile upload(MultipartFile file, int limit, boolean imageOnly) {

@@ -72,6 +72,7 @@ class SubscriptionController {
     @PostMapping(SCHOOL + "/checkout")
     ResponseEntity<SubscriptionLedger.Overview> checkout(@AuthenticationPrincipal SessionPrincipal actor,
                                                          @PathVariable long school, @RequestBody Map<String,Object> command) {
+        ledger.paymentsEnabled();
         if (command.size() != 1 || !Boolean.TRUE.equals(command.get("confirmed"))) {
             throw error(HttpStatus.BAD_REQUEST, "Confirme la autorización para abrir el checkout de prueba.");
         }
@@ -81,14 +82,52 @@ class SubscriptionController {
 
     @PostMapping(SCHOOL + "/cancel-renewal")
     ResponseEntity<SubscriptionLedger.Overview> cancel(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school) {
+        ledger.paymentsEnabled();
         ledger.requestCancellation(school, actor.userId());
         return fresh(ledger.overview(school, actor.userId()));
+    }
+
+    @GetMapping("/platform/courtesies/v1")
+    ResponseEntity<SubscriptionLedger.CourtesyPage> platformCourtesies(@AuthenticationPrincipal SessionPrincipal actor,
+            @RequestParam(defaultValue="") String search, @RequestParam(required=false) SubscriptionLedger.CourtesyStatus status,
+            @RequestParam(defaultValue="9223372036854775807") long before, @RequestParam(defaultValue="20") int limit) {
+        operator(actor);
+        return fresh(ledger.platformCourtesies(search,status,before,limit));
+    }
+
+    @PostMapping("/platform/courtesies/v1/{school}")
+    ResponseEntity<SubscriptionLedger.PlatformCourtesyResult> savePlatformCourtesy(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @RequestBody SubscriptionLedger.CourtesyCommand command) {
+        operator(actor);
+        return fresh(ledger.savePlatformCourtesy(school,actor.userId(),command));
+    }
+
+    @GetMapping(PLATFORM + "/courtesies/{grant}")
+    ResponseEntity<List<SubscriptionLedger.CourtesyHistory>> courtesyHistory(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @PathVariable java.util.UUID grant) {
+        operator(actor);
+        return fresh(ledger.courtesyHistory(school,grant));
+    }
+
+    @GetMapping(PLATFORM + "/courtesies")
+    ResponseEntity<List<SubscriptionLedger.Courtesy>> courtesies(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @RequestParam(defaultValue = "9223372036854775807") long before) {
+        operator(actor);
+        return fresh(ledger.courtesies(school, before));
+    }
+
+    @PostMapping(PLATFORM + "/courtesies")
+    ResponseEntity<SubscriptionLedger.Courtesy> courtesy(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @RequestBody SubscriptionLedger.CourtesyCommand command) {
+        operator(actor);
+        return fresh(ledger.courtesy(school, actor.userId(), command));
     }
 
     @PostMapping(PLATFORM + "/verify")
     ResponseEntity<Void> verify(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
                                 @Valid @RequestBody Verification input) {
         operator(actor);
+        administration.requireLegacyVerification(actor);
         ledger.verifySchool(school, actor.userId(), evidence(input.evidenceReference()));
         return noContent();
     }
@@ -97,6 +136,7 @@ class SubscriptionController {
     ResponseEntity<Void> authority(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school,
                                    @Valid @RequestBody Authority input) {
         operator(actor);
+        administration.requireLegacyVerification(actor);
         ledger.recordAuthority(school, input.accountId(), actor.userId(), evidence(input.evidenceReference()), input.validUntil());
         return noContent();
     }
@@ -105,7 +145,7 @@ class SubscriptionController {
     ResponseEntity<Void> notify(@RequestParam("data.id") String id,
             @RequestHeader("x-signature") String signature, @RequestHeader("x-request-id") String request,
             @RequestBody Map<String,Object> body) {
-        ledger.enabled();
+        ledger.paymentsEnabled();
         if (!validSignature(id, request, signature, settings.webhookSecret(), Instant.now())
                 || !(body.get("data") instanceof Map<?,?> data)
                 || !id.equalsIgnoreCase(Objects.toString(data.get("id"), ""))

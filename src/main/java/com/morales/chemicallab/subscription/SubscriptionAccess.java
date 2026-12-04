@@ -70,7 +70,7 @@ public class SubscriptionAccess implements WebMvcConfigurer {
                 || PATHS.match(CLASS + "/**/own-attempts/*/submit", path)) return false;
         // These operations close existing access or preserve records.
         return !(path.endsWith("/close") || path.endsWith("/end") || "DELETE".equals(method)
-                || PATHS.match("/api/institutions/*/administration/v1/members/*/state/SUSPENDED", path)
-                || PATHS.match("/api/institutions/*/administration/v1/members/*/state/ENDED", path));
+                || PATHS.match("/api/institutions/*/administration/v1/members/*/state/SUSPEND", path)
+                || PATHS.match("/api/institutions/*/administration/v1/members/*/state/END", path));
     }
 }

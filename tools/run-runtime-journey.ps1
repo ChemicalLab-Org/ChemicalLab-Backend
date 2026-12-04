@@ -106,7 +106,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Board installation failed.' }
     }
     if ($Administration -and !$PredecessorJar) {
-        & "$PostgresBin/psql.exe" @sql -f "$repo/src/main/resources/db/runtime/administration-v1.sql" *> "$run/administration-install.log"
+        & "$PostgresBin/psql.exe" @sql -f "$repo/src/main/resources/db/runtime/administration-v1.sql" -f "$repo/src/main/resources/db/runtime/administration-v2.sql" *> "$run/administration-install.log"
         if ($LASTEXITCODE -ne 0) { throw 'Administration installation failed.' }
     }
     if ($Agreements) {
@@ -124,7 +124,7 @@ try {
         $before | Set-Content "$run/agreements-preservation.sha256"
     }
     if ($Subscriptions) {
-        & "$PostgresBin/psql.exe" @sql -f "$repo/src/main/resources/db/runtime/agreements-v1.sql" -f "$repo/src/main/resources/db/runtime/subscriptions-v1.sql" *> "$run/subscriptions-install.log"
+        & "$PostgresBin/psql.exe" @sql -f "$repo/src/main/resources/db/runtime/agreements-v1.sql" -f "$repo/src/main/resources/db/runtime/subscriptions-v1.sql" -f "$repo/src/main/resources/db/runtime/subscriptions-v2.sql" *> "$run/subscriptions-install.log"
         if ($LASTEXITCODE -ne 0) { Get-Content "$run/subscriptions-install.log" -Tail 15; throw 'Subscription installation failed.' }
     }
     $app = Start-Application 'runtime' 'validate' -ProvisionPlatform:$Administration

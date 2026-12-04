@@ -8,6 +8,9 @@ import com.morales.chemicallab.entity.LogEventType;
 import com.morales.chemicallab.entity.LogSeverity;
 import com.morales.chemicallab.entity.Role;
 import com.morales.chemicallab.service.AuditLogService;
+import com.morales.chemicallab.service.InstitutionalAdministration;
+import com.morales.chemicallab.security.SessionPrincipal;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -20,24 +23,19 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.time.LocalDateTime;
 
-/**
- * Endpoints de consulta de logs/trazabilidad para el panel administrativo. Son de solo
- * lectura y están restringidos al rol ADMINISTRADOR en {@code SecurityConfig}
- * ({@code /api/admin/**}). No se exponen contraseñas ni tokens: el contenido proviene de
- * registros que por diseño nunca almacenan datos sensibles.
- */
+/** Consulta técnica de solo lectura para la autoridad de plataforma. */
 @RestController
 @RequestMapping("/api/admin/logs")
 @RequiredArgsConstructor
 public class AdminAuditLogController {
 
-    private static final int MAX_PAGE_SIZE = 100;
+    private final InstitutionalAdministration administration;
 
     private final AuditLogService auditLogService;
     private final com.morales.chemicallab.security.storage.QueryLimits queryLimits;
 
     @GetMapping
-    public AuditLogPageResponse listarLogs(
+    public AuditLogPageResponse listarLogs(@AuthenticationPrincipal SessionPrincipal actor,
             @RequestParam(required = false) LogCategory category,
             @RequestParam(required = false) LogEventType eventType,
             @RequestParam(required = false) LogSeverity severity,
@@ -50,6 +48,7 @@ public class AdminAuditLogController {
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
 
+        administration.requirePlatform(actor);
         queryLimits.page(page,size);
         search=com.morales.chemicallab.security.storage.QueryLimits.search(search);
         int safePage=page;
@@ -57,16 +56,18 @@ public class AdminAuditLogController {
         Pageable pageable = PageRequest.of(safePage, safeSize,org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC,"createdAt","id"));
 
         return AuditLogPageResponse.from(
-                auditLogService.listLogs(category, eventType, severity, actorRole, search, from, to, pageable));
+                auditLogService.listTechnicalLogs(category, eventType, severity, actorRole, search, from, to, pageable));
     }
 
     @GetMapping("/{id}")
-    public AuditLogResponse verLog(@PathVariable Long id) {
-        return auditLogService.getLogById(id);
+    public AuditLogResponse verLog(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable Long id) {
+        administration.requirePlatform(actor);
+        return auditLogService.getTechnicalLog(id);
     }
 
     @GetMapping("/summary")
-    public AuditLogSummaryResponse resumen() {
-        return auditLogService.getSummary();
+    public AuditLogSummaryResponse resumen(@AuthenticationPrincipal SessionPrincipal actor) {
+        administration.requirePlatform(actor);
+        return auditLogService.getTechnicalSummary();
     }
 }

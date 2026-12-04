@@ -10,6 +10,16 @@ public class AdministrationRuntimeContract {
     private final JdbcTemplate jdbc;
     private volatile Boolean installed;
 
+    public boolean coordinated() {
+        return installed() && Boolean.TRUE.equals(jdbc.queryForObject(
+                "select to_regclass('administration_runtime.principals') is not null", Boolean.class));
+    }
+
+    public boolean supportInstalled() {
+        return Boolean.TRUE.equals(jdbc.queryForObject(
+                "select to_regclass('administration_runtime.support_operations') is not null", Boolean.class));
+    }
+
     public boolean installed() {
         Boolean state = installed;
         if (state != null) return state;
