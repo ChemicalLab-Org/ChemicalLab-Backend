@@ -20,7 +20,7 @@ public class SubscriptionLedger implements InitializingBean {
                        long storageBytes) {}
     public record School(long id, String name) {}
     public record Options(boolean enabled, List<School> schools, Long nextAfter) {}
-    public record Overview(String mode, long institutionId, String name, boolean administrativeActive,
+    public record Overview(String mode, long institutionId, String name, boolean administrativeActive, String administrativeStatus, boolean paymentsEnabled,
                            boolean canContract, boolean canCancel, Plan plan, int activeUsers, long usedBytes,
                            String status, OffsetDateTime trialStart, OffsetDateTime trialEnd, OffsetDateTime courtesyUntil,
                            OffsetDateTime paidFrom, OffsetDateTime paidUntil, OffsetDateTime nextCharge,
@@ -103,7 +103,7 @@ public class SubscriptionLedger implements InitializingBean {
         checkReader(school, actor);
         boolean representative = authority(school, actor) != null;
         return sql.sql("""
-                SELECT %s, i.name,i.active,s.seats,q.used_bytes,s.trial_start,s.trial_end,
+                SELECT %s, i.name,i.active,%s administrative_status,s.seats,q.used_bytes,s.trial_start,s.trial_end,
                        paid.starts_at,paid.ends_at,c.next_charge,c.provider_status,c.closed_at,
                        c.cancel_requested_at,c.checkout_url,c.provider_id,c.ref,c.actor_id,c.sent_at,
                        s.trial_end>statement_timestamp() AS in_trial, (%s) courtesy_until,
@@ -117,7 +117,7 @@ public class SubscriptionLedger implements InitializingBean {
                 LEFT JOIN LATERAL (SELECT * FROM subscription_runtime.contract WHERE institution_id=s.institution_id
                     AND provider_mode=:mode ORDER BY created_at DESC LIMIT 1) c ON true
                 WHERE s.institution_id=:school
-                """.formatted(COLUMNS, COURTESY.formatted("s.institution_id"), PAID.formatted("s.institution_id")))
+                """.formatted(COLUMNS, PLATFORM_ADMINISTRATIVE_STATUS, COURTESY.formatted("s.institution_id"), PAID.formatted("s.institution_id")))
                 .param("school", school).param("mode", settings.mode().name()).query((rs, index) -> {
                     var trialStart = rs.getObject("trial_start", OffsetDateTime.class);
                     var trialEnd = rs.getObject("trial_end", OffsetDateTime.class);
@@ -143,7 +143,8 @@ public class SubscriptionLedger implements InitializingBean {
                     boolean canContract = settings.paymentsEnabled() && representative && active && trialStart != null && !trial && !rs.getBoolean("prepaid")
                             && (closed || !closing && (rs.getObject("ref") == null || rs.getLong("actor_id") == actor
                                 && (provider == null || "pending".equals(provider))));
-                    return new Overview(settings.mode().name(), school, rs.getString("name"), active, canContract,
+                    return new Overview(settings.mode().name(), school, rs.getString("name"), active,
+                            rs.getString("administrative_status"), settings.paymentsEnabled(), canContract,
                             settings.paymentsEnabled() && representative && !closed && !closing && rs.getObject("ref") != null, plan(rs), rs.getInt("seats"),
                             rs.getLong("used_bytes"), status, trialStart, trialEnd, courtesyUntil, paidFrom, paidUntil,
                             closing || closed ? null : rs.getObject("next_charge", OffsetDateTime.class), checkout);
@@ -424,6 +425,8 @@ public class SubscriptionLedger implements InitializingBean {
                 """).param("ref", contract.ref()).param("done", done).param("attempts", contract.attempts())
                 .param("claimedCancellation", contract.cancelAt(), java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
     }
+
+    public boolean allowsPayments() { return settings.paymentsEnabled(); }
 
     public boolean blocked(long school) {
         if (!settings.enabled()) return false;

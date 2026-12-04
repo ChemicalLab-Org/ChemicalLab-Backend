@@ -209,7 +209,14 @@ public class InstitutionalAdministration {
                     """,
                     after, limit, "id"))
             : contract.coordinated() ? page("""
-                select i.id,i.name,i.active from evaluation_runtime.institutions i where exists(
+                select i.id,i.name,i.active,exists(
+                  select 1 from administration_runtime.principals p
+                  join evaluation_runtime.memberships m on m.id=p.membership_id and m.institution_id=p.institution_id
+                  join user_accounts u on u.id=m.account_id
+                  join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
+                  cross join (select statement_timestamp() at) t
+                  where p.institution_id=i.id and m.account_id=? and g.role='ADMIN_INSTITUCION' and (%s)
+                ) principal from evaluation_runtime.institutions i where exists(
                 select 1 from evaluation_runtime.memberships m
                 join user_accounts u on u.id=m.account_id
                 join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=i.id
@@ -218,7 +225,7 @@ public class InstitutionalAdministration {
                 where m.account_id=? and m.institution_id=i.id and (%s) and (
                   (g.role='ADMIN_INSTITUCION' and (p.membership_id is null or p.membership_id=m.id))
                   or g.role in ('GESTOR_USUARIOS','COORDINADOR_ACADEMICO'))) and i.id>?
-                """.formatted(EvaluationRuntime.ROLE),after,limit,"id",actor.userId())
+                """.formatted(EvaluationRuntime.ROLE,EvaluationRuntime.ROLE),after,limit,"id",actor.userId(),actor.userId())
             : page("""
                 select i.id,i.name,i.active from evaluation_runtime.institutions i where exists(
                     select 1
@@ -226,6 +233,25 @@ public class InstitutionalAdministration {
                     and m.account_id=? and m.institution_id=i.id)
                 and i.id>?
                 """, after, limit, "id", actor.userId()));
+    }
+
+    public record SchoolStatus(String administrative, String term, boolean verified, boolean accepted,
+                               boolean paymentsEnabled) {}
+
+    public SchoolStatus schoolStatus(SessionPrincipal actor, long institution) {
+        return available(actor, () -> {
+            if (!contract.coordinated()) throw denied();
+            lock(institution, false);
+            id("select m.id " + ADMINS + """
+                and m.account_id=? and m.institution_id=? and exists (
+                    select 1 from administration_runtime.principals p
+                    where p.institution_id=m.institution_id and p.membership_id=m.id)
+                """, actor.userId(), institution);
+            boolean verified = verifiedPrincipal(institution);
+            var access = subscriptions.platformAccess(institution);
+            return new SchoolStatus(access.administrativeStatus(), access.term(), verified,
+                    agreements.mayActivateInstitution(institution), subscriptions.allowsPayments());
+        });
     }
 
     public long createInstitution(SessionPrincipal actor, String name, UUID operation) {
@@ -256,10 +282,8 @@ public class InstitutionalAdministration {
         return institution;
     }
 
-    public void institutionState(SessionPrincipal actor, long institution, boolean active) {
-        available(actor, () -> platformOnly(actor, () -> {
-            lock(institution, true);
-            if (active && contract.coordinated() && !exists("""
+    private boolean verifiedPrincipal(long institution) {
+        return exists("""
                     select exists(select 1 from subscription_runtime.school s
                       join administration_runtime.principals p on p.institution_id=s.institution_id
                       join evaluation_runtime.memberships m on m.id=p.membership_id and m.active
@@ -269,7 +293,13 @@ public class InstitutionalAdministration {
                         and p.membership_id=(select case when r.valid_until is null or r.valid_until>statement_timestamp() then r.membership_id end
                           from administration_runtime.representation_reviews r where r.institution_id=p.institution_id
                           order by r.checked_at desc,r.operation_id desc limit 1))
-                    """, institution)) throw conflict("Completa la verificación antes de habilitar el colegio.");
+                    """, institution);
+    }
+
+    public void institutionState(SessionPrincipal actor, long institution, boolean active) {
+        available(actor, () -> platformOnly(actor, () -> {
+            lock(institution, true);
+            if (active && contract.coordinated() && !verifiedPrincipal(institution)) throw conflict("Completa la verificación antes de habilitar el colegio.");
             if (active && !agreements.mayActivateInstitution(institution)) {
                 throw conflict("El director verificado debe aceptar las condiciones institucionales vigentes antes de habilitar el colegio.");
             }
@@ -343,6 +373,10 @@ public class InstitutionalAdministration {
                 cross join (select statement_timestamp() at) t
                 where m.institution_id=? and m.id=? and g.role in ('DOCENTE','ESTUDIANTE') and
                 """ + EvaluationRuntime.ROLE + " limit 1", institution,membership);
+            if (exists("""
+                    select exists(select 1 from evaluation_runtime.memberships
+                      where account_id=? and institution_id<>? and (valid_until is null or valid_until>statement_timestamp()))
+                    """, account, institution)) throw denied();
             var user = users.findById(account).orElseThrow(InstitutionalAdministration::denied);
             sessions.lock(user);
             var replay=jdbc.queryForList("""
@@ -377,7 +411,7 @@ public class InstitutionalAdministration {
 
     private CreatedMember createMember(SessionPrincipal actor, long institution, NewAccount request, String temporary, String email) {
         String username = request.username();
-        if (username == null || !username.matches("[A-Za-z0-9][A-Za-z0-9._-]{2,63}")) {
+        if (username == null || !username.matches("[\\p{L}0-9][\\p{L}\\p{M}0-9._-]{2,63}")) {
             throw invalid("Usa un identificador nuevo de 3 a 64 caracteres sin espacios.");
         }
         String name = label(request.displayName(), 200);
@@ -390,6 +424,22 @@ public class InstitutionalAdministration {
         jdbc.update("insert into administration_runtime.member_names values(?,?,?)", membership, institution, name);
         evidence(actor, institution, "MEMBERSHIP_CREATED", "InstitutionMembership", membership, membership);
         return new CreatedMember(membership, username, temporary);
+    }
+
+    public record Rename(String displayName) {}
+
+    public void rename(SessionPrincipal actor, long institution, long membership, Rename request) {
+        scoped(actor, institution, true, Capability.USERS, admin -> {
+            restrictMember(institution, membership, admin);
+            changed(jdbc.update("""
+                insert into administration_runtime.member_names(membership_id,institution_id,display_name)
+                select id,institution_id,? from evaluation_runtime.memberships
+                where institution_id=? and id=? and (valid_until is null or valid_until>statement_timestamp())
+                on conflict(membership_id) do update set display_name=excluded.display_name
+                """, label(request.displayName(), 200), institution, membership));
+            evidence(actor, institution, "MEMBER_RENAMED", "InstitutionMembership", membership, membership);
+            return null;
+        });
     }
 
     public void membershipState(SessionPrincipal actor, long institution, long membership, MemberState state) {
@@ -429,6 +479,7 @@ public class InstitutionalAdministration {
             if (contract.coordinated() && role==MemberRole.ADMIN_INSTITUCION && exists("""
                 select exists(select 1 from administration_runtime.principals where institution_id=?)
                 """,institution)) throw denied();
+            if (contract.coordinated()) restrictMember(institution, membership, admin);
             return grantRole(actor, institution, membership, role);
         });
     }
@@ -460,8 +511,8 @@ public class InstitutionalAdministration {
     public void revokeRole(SessionPrincipal actor, long institution, long membership, MemberRole role) {
         scoped(actor, institution, true, Capability.ROLES, admin -> {
             require(ACADEMIC + "memberships", institution, membership);
+            if (contract.coordinated()) restrictMember(institution,membership,admin);
             if (role == MemberRole.ADMIN_INSTITUCION) {
-                restrictMember(institution,membership,admin);
                 retainAdministrator(institution, membership);
             }
             revokeGrantedRole(actor, institution, membership, role);
@@ -637,21 +688,33 @@ public class InstitutionalAdministration {
         });
     }
 
+    // Both the paged directory and mutations use the same membership boundary.
+    // The caller binds the acting membership, already authorized by scoped().
+    String manageableMember() {
+        String ordinary = """
+            m.id<>acting_member.id and (m.valid_until is null or m.valid_until>statement_timestamp())
+            and exists(select 1 from user_accounts account where account.id=m.account_id and account.role<>'ADMINISTRADOR')
+            """;
+        if (!contract.coordinated()) return ordinary;
+        return ordinary + """
+            and not exists(select 1 from administration_runtime.principals p
+                           where p.institution_id=m.institution_id and p.membership_id=m.id)
+            and (not exists(select 1 from evaluation_runtime.roles privileged
+                            where privileged.institution_id=m.institution_id and privileged.membership_id=m.id
+                              and privileged.revoked_at is null
+                              and (privileged.valid_until is null or privileged.valid_until>statement_timestamp())
+                              and privileged.role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS','COORDINADOR_ACADEMICO'))
+                 or exists(select 1 from administration_runtime.principals p
+                           where p.institution_id=m.institution_id and p.membership_id=acting_member.id))
+            """;
+    }
+
     private void restrictMember(long institution, long membership, long actorMember) {
-        if (!contract.coordinated()) return;
-        if (exists("""
-            select exists(select 1 from administration_runtime.principals p
-              where p.institution_id=? and p.membership_id=?)
-            """,institution,membership)) throw conflict("La plataforma administra la cuenta principal.");
-        if (exists("""
-            select exists(select 1 from evaluation_runtime.roles
-              where institution_id=? and membership_id=? and revoked_at is null
-              and (valid_until is null or valid_until>statement_timestamp())
-              and role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS','COORDINADOR_ACADEMICO'))
-            """,institution,membership) && !exists("""
-                select exists(select 1 from administration_runtime.principals
-                  where institution_id=? and membership_id=?)
-                """,institution,actorMember)) throw denied();
+        if (!exists("""
+                select exists(select 1 from evaluation_runtime.memberships m
+                cross join (select ?::bigint id) acting_member
+                where m.institution_id=? and m.id=? and
+                """ + manageableMember() + ")", actorMember, institution, membership)) throw denied();
     }
 
     public record Permissions(boolean users, boolean academic, boolean roles, boolean library) {}

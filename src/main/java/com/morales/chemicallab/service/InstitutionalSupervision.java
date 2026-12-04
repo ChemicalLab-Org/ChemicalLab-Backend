@@ -19,6 +19,32 @@ public class InstitutionalSupervision {
     private final JdbcTemplate jdbc;
     private final InstitutionalAdministration administration;
 
+    public Page users(SessionPrincipal actor, long institution, String role, boolean mine, long after, int limit) {
+        if (!List.of("", "DOCENTE", "ESTUDIANTE").contains(role)) throw InstitutionalAdministration.invalid("Función inválida.");
+        return administration.scoped(actor, institution, false, InstitutionalAdministration.Capability.USERS, admin ->
+            administration.page("""
+                select m.id,coalesce(n.display_name,u.username) name,u.username,
+                       case when m.active then 'ACTIVE' else 'SUSPENDED' end state,grants.roles
+                from evaluation_runtime.memberships m
+                join user_accounts u on u.id=m.account_id
+                left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
+                cross join lateral (
+                    select string_agg(g.role,',' order by g.role) roles
+                    from evaluation_runtime.roles g where g.membership_id=m.id and g.institution_id=m.institution_id
+                      and g.valid_from<=statement_timestamp() and g.revoked_at is null
+                      and (g.valid_until is null or g.valid_until>statement_timestamp())
+                ) grants
+                cross join (select ?::bigint id) acting_member
+                where m.institution_id=? and %s
+                  and (?='' or ?=any(string_to_array(grants.roles,',')))
+                  and (not ? or exists(select 1 from administration_runtime.changes c
+                       where c.institution_id=m.institution_id and c.subject_membership_id=m.id
+                         and c.action='MEMBERSHIP_CREATED' and c.actor_id=?))
+                  and m.id>?
+                """.formatted(administration.manageableMember()), after, limit, "m.id",
+                    admin, institution, role, role, mine, actor.userId()));
+    }
+
     public Page list(SessionPrincipal actor, long institution, Section section, Library library, long after, int limit) {
         return administration.scoped(actor, institution, false, switch (section) {
             case PERIODS, CLASSES, ENROLLMENTS, TEACHING -> InstitutionalAdministration.Capability.ACADEMIC;

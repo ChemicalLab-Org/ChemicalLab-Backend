@@ -136,6 +136,25 @@ public class InstitutionalAdministrationController {
         return fresh(supervision.list(actor, institution, section, library, after, limit));
     }
 
+    @GetMapping(INSTITUTION + "/school-status")
+    public ResponseEntity<SchoolStatus> schoolStatus(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution) {
+        return fresh(admin.schoolStatus(actor, institution));
+    }
+
+    @GetMapping(INSTITUTION + "/users")
+    public ResponseEntity<Page> users(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution,
+            @RequestParam(defaultValue = "") String role, @RequestParam(defaultValue = "false") boolean mine,
+            @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "20") int limit) {
+        return fresh(supervision.users(actor, institution, role, mine, after, limit));
+    }
+
+    @PatchMapping(INSTITUTION + "/members/{member}")
+    public ResponseEntity<Void> rename(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution,
+            @PathVariable long member, @RequestBody Rename request) {
+        admin.rename(actor, institution, member, request);
+        return ResponseEntity.noContent().build();
+    }
+
     @GetMapping(INSTITUTION + "/summary")
     public ResponseEntity<Map<String,Object>> summary(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution) {
         return fresh(supervision.summary(actor, institution));
