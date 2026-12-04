@@ -356,41 +356,59 @@ public class InstitutionalAdministration {
     }
 
     public AccountReceipt resetSchoolMember(SessionPrincipal actor, long institution, long membership, AccountCommand request) {
-        return scoped(actor,institution,true,Capability.USERS,actorMember -> {
-            restrictMember(institution,membership,actorMember);
-            if (request.operationId()==null || !PasswordPolicy.valid(request.temporaryPassword())) throw invalid("Indica una contraseña temporal válida.");
-            long account = id("""
-                select m.account_id from evaluation_runtime.memberships m
-                join user_accounts u on u.id=m.account_id join evaluation_runtime.roles g on g.membership_id=m.id
-                cross join (select statement_timestamp() at) t
-                where m.institution_id=? and m.id=? and g.role in ('DOCENTE','ESTUDIANTE') and
-                """ + EvaluationRuntime.ROLE + " limit 1", institution,membership);
-            if (exists("""
-                    select exists(select 1 from evaluation_runtime.memberships
-                      where account_id=? and institution_id<>? and (valid_until is null or valid_until>statement_timestamp()))
-                    """, account, institution)) throw denied();
-            var user = users.findById(account).orElseThrow(InstitutionalAdministration::denied);
-            sessions.lock(user);
-            var replay=jdbc.queryForList("""
-                select operator_id,institution_id,membership_id from administration_runtime.ordinary_recoveries where operation_id=?
-                """,request.operationId());
-            if (!replay.isEmpty()) {
-                var receipt=replay.get(0);
-                if (!receipt.get("operator_id").equals(actor.userId()) || !receipt.get("institution_id").equals(institution)
-                        || !receipt.get("membership_id").equals(membership) || !Boolean.TRUE.equals(user.getTemporaryPassword())
-                        || !passwords.matches(request.temporaryPassword(),user.getPassword())) {
-                    throw conflict("La operación ya se usó o la contraseña temporal cambió.");
-                }
-            } else {
-                user.setPassword(passwords.encode(request.temporaryPassword()));
-                user.setTemporaryPassword(true);
-                users.saveAndFlush(user);
-                jdbc.update("insert into administration_runtime.ordinary_recoveries values(?,?,?,?)",
-                        request.operationId(),institution,membership,actor.userId());
-                evidence(actor,institution,"ORDINARY_PASSWORD_RESET","InstitutionMembership",membership,membership);
-            }
-            return new AccountReceipt(membership,user.getUsername());
+        return scoped(actor, institution, true, Capability.USERS, actorMember ->
+                resetMemberPassword(actor, institution, membership, request, actorMember, false));
+    }
+
+    public AccountReceipt recoverSchoolDelivery(SessionPrincipal actor, long institution, UUID creation, AccountCommand request) {
+        return scoped(actor, institution, true, Capability.USERS, actorMember -> {
+            var members = jdbc.queryForList("""
+                select membership_id from administration_runtime.provision_receipts
+                where operation_id=? and institution_id=? and actor_id=? and class_id=0 and role in ('DOCENTE','ESTUDIANTE')
+                """, Long.class, creation, institution, actor.userId());
+            if (members.isEmpty()) throw conflict("No hay un alta confirmada para esta entrega.");
+            return resetMemberPassword(actor, institution, members.get(0), request, actorMember, true);
         });
+    }
+
+    private AccountReceipt resetMemberPassword(SessionPrincipal actor, long institution, long membership,
+                                               AccountCommand request, long actorMember, boolean pendingDelivery) {
+        restrictMember(institution,membership,actorMember);
+        if (request.operationId()==null || !PasswordPolicy.valid(request.temporaryPassword())) throw invalid("Indica una contraseña temporal válida.");
+        long account = id("""
+            select m.account_id from evaluation_runtime.memberships m
+            join user_accounts u on u.id=m.account_id join evaluation_runtime.roles g on g.membership_id=m.id
+            cross join (select statement_timestamp() at) t
+            where m.institution_id=? and m.id=? and g.role in ('DOCENTE','ESTUDIANTE') and
+            """ + EvaluationRuntime.ROLE + " limit 1", institution,membership);
+        if (exists("""
+                select exists(select 1 from evaluation_runtime.memberships
+                  where account_id=? and institution_id<>? and (valid_until is null or valid_until>statement_timestamp()))
+                """, account, institution)) throw denied();
+        var user = users.findById(account).orElseThrow(InstitutionalAdministration::denied);
+        sessions.lock(user);
+        if (pendingDelivery && !Boolean.TRUE.equals(user.getTemporaryPassword())) {
+            throw conflict("La persona ya cambió su contraseña temporal.");
+        }
+        var replay=jdbc.queryForList("""
+            select operator_id,institution_id,membership_id from administration_runtime.ordinary_recoveries where operation_id=?
+            """,request.operationId());
+        if (!replay.isEmpty()) {
+            var receipt=replay.get(0);
+            if (!receipt.get("operator_id").equals(actor.userId()) || !receipt.get("institution_id").equals(institution)
+                    || !receipt.get("membership_id").equals(membership) || !Boolean.TRUE.equals(user.getTemporaryPassword())
+                    || !passwords.matches(request.temporaryPassword(),user.getPassword())) {
+                throw conflict("La operación ya se usó o la contraseña temporal cambió.");
+            }
+        } else {
+            user.setPassword(passwords.encode(request.temporaryPassword()));
+            user.setTemporaryPassword(true);
+            users.saveAndFlush(user);
+            jdbc.update("insert into administration_runtime.ordinary_recoveries values(?,?,?,?)",
+                    request.operationId(),institution,membership,actor.userId());
+            evidence(actor,institution,"ORDINARY_PASSWORD_RESET","InstitutionMembership",membership,membership);
+        }
+        return new AccountReceipt(membership,user.getUsername());
     }
 
     public CreatedMember member(SessionPrincipal actor, long institution, NewAccount request) {
@@ -407,8 +425,13 @@ public class InstitutionalAdministration {
             throw invalid("Usa un identificador nuevo de 3 a 64 caracteres sin espacios.");
         }
         String name = label(request.displayName(), 200);
-        long account = users.saveAndFlush(UserAccount.builder().username(username).email(email).password(passwords.encode(temporary))
-                .role(Role.INSTITUCIONAL).active(true).temporaryPassword(true).build()).getId();
+        var accounts = jdbc.queryForList("""
+            insert into user_accounts(username,email,password,role,active,temporary_password,credentials_version,created_at)
+            values(?,?,?,'INSTITUCIONAL',true,true,0,localtimestamp)
+            on conflict (username) do nothing returning id
+            """, Long.class, username, email, passwords.encode(temporary));
+        if (accounts.isEmpty()) throw conflict("Ese nombre de usuario ya existe. Elige otro o usa una sugerencia.");
+        long account = accounts.get(0);
         long membership = id("""
             insert into evaluation_runtime.memberships(institution_id,account_id,valid_from)
             values(?,?,statement_timestamp()) returning id

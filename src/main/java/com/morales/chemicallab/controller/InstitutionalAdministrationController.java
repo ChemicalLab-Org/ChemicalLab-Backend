@@ -60,6 +60,12 @@ public class InstitutionalAdministrationController {
         return fresh(admin.createSchoolStudent(actor,institution,command));
     }
 
+    @PostMapping(INSTITUTION + "/deliveries/{creation}/temporary-password")
+    public ResponseEntity<AccountReceipt> recoverSchoolDelivery(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @PathVariable UUID creation, @Valid @RequestBody AccountCommand command) {
+        return fresh(admin.recoverSchoolDelivery(actor, institution, creation, command));
+    }
+
     @PostMapping(INSTITUTION + "/members/{member}/temporary-password")
     public ResponseEntity<AccountReceipt> resetSchoolMember(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long institution,@PathVariable long member,@Valid @RequestBody AccountCommand command) {
