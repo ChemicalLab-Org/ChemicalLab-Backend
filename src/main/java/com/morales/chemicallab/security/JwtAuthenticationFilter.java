@@ -65,7 +65,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     String path = request.getServletPath();
                     Long institution = institution(path);
                     var pending = agreements.pendingScope(principal.userId(), institution);
-                    if (pending != null) {
+                    if (pending != null && !(pending == AgreementService.PendingScope.INSTITUTION && schoolStatus(request))) {
                         Long affected = pending == AgreementService.PendingScope.INSTITUTION ? institution : null;
                         reject(response, 403, "AGREEMENTS_REQUIRED", "Revise los acuerdos pendientes para continuar.", affected);
                         return;
@@ -82,6 +82,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
         // Do not catch downstream controller exceptions as authentication failures.
         chain.doFilter(request, response);
+    }
+
+    private static boolean schoolStatus(HttpServletRequest request) {
+        return read(request) && PATHS.match("/api/institutions/*/administration/v1/school-status", request.getServletPath());
     }
 
     private static boolean subscriptionManagement(HttpServletRequest request) {

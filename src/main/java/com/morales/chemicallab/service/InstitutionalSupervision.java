@@ -149,7 +149,7 @@ public class InstitutionalSupervision {
                 args.add(limit + 1);
             }
             args.add(limit + 1);
-            var rows = jdbc.queryForList(String.join(" union all ", queries) + " order by id desc limit ?", args.toArray());
+            var rows = jdbc.queryForList("select * from (" + String.join(" union all ", queries) + ") events order by id desc limit ?", args.toArray());
             return InstitutionalAdministration.page(rows, limit);
         });
     }
