@@ -1,5 +1,11 @@
 package com.morales.chemicallab.service;
 
+import com.morales.chemicallab.dto.InstitutionalAttemptTrace;
+import com.morales.chemicallab.dto.InstitutionalEvaluationRead;
+import com.morales.chemicallab.dto.NewEvaluationExecution;
+import com.morales.chemicallab.dto.RegisterAttemptEventRequest;
+import com.morales.chemicallab.entity.AttemptEventType;
+import com.morales.chemicallab.entity.AttemptTool;
 import com.morales.chemicallab.security.SessionPrincipal;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -13,6 +19,8 @@ import org.springframework.web.server.ResponseStatusException;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -26,7 +34,8 @@ import static org.mockito.Mockito.*;
  * Runtime institucional nativo sobre una base desechable propia con los contratos reales evaluation-v1, content-v1
  * y closures-v1. Archivar o retirar: sin intentos nuevos, el intento en curso conserva su plazo (T05) y, sin intentos
  * pendientes, el grupo queda cerrado para la revisión del alumno (18.6). Canal de pizarras de la sección: solo
- * docentes de la sección y alumnos con matrícula vigente en ella.
+ * docentes de la sección y alumnos con matrícula vigente en ella. Trazabilidad del intento (traces-v1): solo el intento
+ * propio y abierto, sin duplicados, con tope y auditada; la tabla conserva la historia y no admite otro alcance.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class InstitutionalRuntimeDbTest {
@@ -61,7 +70,7 @@ class InstitutionalRuntimeDbTest {
             create table concept_content_formation_steps(id bigint); create table concept_content_key_points(id bigint);
             create table concept_content_examples(id bigint);
             """);
-        for (String contract : new String[] {"evaluation-v1", "content-v1", "closures-v1"})
+        for (String contract : new String[] {"evaluation-v1", "content-v1", "closures-v1", "traces-v1"})
             sql.execute(new ClassPathResource("db/runtime/" + contract + ".sql").getContentAsString(StandardCharsets.UTF_8));
         // Los hechos se insertan directamente: los disparadores de autoría y auditoría no son el objeto de esta prueba.
         sql.execute("set session_replication_role = replica");
@@ -223,6 +232,124 @@ class InstitutionalRuntimeDbTest {
         access.observe(actor(TEACHER), section(SCHOOL, CLASS, true), true);
         assertThatThrownBy(() -> access.observe(actor(TEACHER), section(SCHOOL, other, true), true))
             .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+    }
+
+    @Test
+    void attemptIncidentsAreAcceptedOnlyOnTheOpenAttemptDeduplicatedCappedAndAudited() {
+        var f = evaluation(1);
+        long pupil = student(f);
+        long running = attempt(f, pupil, 1, "IN_PROGRESS", false, "now()+interval '20 minutes'");
+        var reader = mock(NewEvaluationExecutionService.class);
+        var audit = mock(AuditLogService.class);
+        var status = new java.util.concurrent.atomic.AtomicReference<>("IN_PROGRESS");
+        var deadline = new java.util.concurrent.atomic.AtomicReference<>(Instant.now().plusSeconds(1200));
+        var track = new java.util.concurrent.atomic.AtomicBoolean(true);
+        when(reader.read(any(), anyLong(), anyLong(), anyLong(), anyLong(), anyLong(), any(), anyString(), any()))
+            .thenAnswer(call -> switch (call.<String>getArgument(7)) {
+                case "own" -> new NewEvaluationExecution.Attempt(null, running, status.get(), 1, Instant.now().minusSeconds(60),
+                    deadline.get(), List.of(), 0, List.of());
+                case "delivery" -> new InstitutionalEvaluationRead.Delivery(null, "Óxidos", null, null, null, 30, false, true,
+                    track.get(), "ALL_AT_ONCE", false, List.of(), Instant.now());
+                default -> new NewEvaluationExecution.Review(null, running, pupil, status.get(), null, null, null, null, false,
+                    null, null, Instant.now(), null, List.of(), List.of());
+            });
+        var events = new InstitutionalAttemptEventService(reader, sql,
+            new org.springframework.jdbc.datasource.DataSourceTransactionManager(source), audit);
+        var scope = new InstitutionalAttemptEventService.Scope(SCHOOL, CLASS, f.resource, f.delivery, f.revision, running);
+        var student = actor(pupil);
+
+        // Los hitos los pone el servidor una sola vez, aunque la operación se reintente.
+        events.lifecycle(student, scope, AttemptEventType.ATTEMPT_STARTED, null);
+        events.lifecycle(student, scope, AttemptEventType.ATTEMPT_STARTED, null);
+        assertThat(status(() -> events.record(student, scope, request(AttemptEventType.ATTEMPT_SUBMITTED, null, null)))).isEqualTo(400);
+
+        var hidden = request(AttemptEventType.TAB_HIDDEN, null, "VISIBILITY_CHANGE");
+        assertThat(events.record(student, scope, hidden).recorded()).isTrue();
+        assertThat(events.record(student, scope, hidden).recorded()).as("mismo hecho repetido").isFalse();
+        var tool = new RegisterAttemptEventRequest(AttemptEventType.TOOL_OPENED, "x".repeat(250), AttemptTool.PERIODIC_TABLE, "BUTTON<x>");
+        var summary = events.record(student, scope, tool);
+        assertThat(summary.recorded()).isTrue();
+        assertThat(summary.totalEvents()).isEqualTo(3);
+        assertThat(summary.tabExitCount()).isEqualTo(1);
+        verify(audit, times(2)).recordEvent(eq(com.morales.chemicallab.entity.LogEventType.EVALUATION_ATTEMPT_EVENT_RECORDED),
+            any(), eq("InstitutionalAttempt"), eq(running), any(), anyString(), anyString(), anyString());
+
+        // Sin detección de pestaña no se aceptan incidencias de foco; el intento de salida sí.
+        track.set(false);
+        assertThat(status(() -> events.record(student, scope, request(AttemptEventType.WINDOW_BLUR, null, null)))).isEqualTo(400);
+        assertThat(events.record(student, scope, request(AttemptEventType.EXIT_ATTEMPTED, null, "BUTTON_EXIT")).recorded()).isTrue();
+
+        // Docente: la línea de tiempo en orden, sin datos del contenido, con la herramienta y el origen saneado.
+        var trace = events.trace(actor(TEACHER), scope, 0, 25);
+        assertThat(trace.events()).extracting(InstitutionalAttemptTrace.Event::eventType)
+            .containsExactly("ATTEMPT_STARTED", "TAB_HIDDEN", "TOOL_OPENED", "EXIT_ATTEMPTED");
+        assertThat(trace.events().get(2).metadata()).isEqualTo("tool=PERIODIC_TABLE;source=BUTTONx");
+        assertThat(trace.events().get(2).description()).hasSize(200);
+        assertThat(trace.toolsUsed()).containsExactly("PERIODIC_TABLE");
+        assertThat(trace.trackTabExit()).isTrue();
+        assertThat(trace.exitAttemptCount()).isEqualTo(1);
+
+        // Tope por intento: no se registra más, pero la respuesta no falla.
+        sql.update("""
+            insert into evaluation_runtime.attempt_events(institution_id,class_id,resource_id,delivery_id,revision_id,attempt_id,
+              account_id,event_type,occurred_at)
+            select ?,?,?,?,?,?,?,'NAVIGATION_BLOCKED',now()-make_interval(secs=>g) from generate_series(1,?) g""",
+            SCHOOL, CLASS, f.resource, f.delivery, f.revision, running, pupil,
+            InstitutionalAttemptEventService.MAX_EVENTS_PER_ATTEMPT - 4);
+        assertThat(events.record(student, scope, request(AttemptEventType.TOOL_RETURNED, AttemptTool.PERIODIC_TABLE, null))
+            .recorded()).isFalse();
+
+        // Fuera de la ventana: enviado o vencido su plazo (T05), ya no admite incidencias.
+        deadline.set(Instant.now().minusSeconds(1));
+        assertThat(status(() -> events.record(student, scope, request(AttemptEventType.EXIT_ATTEMPTED, null, null)))).isEqualTo(409);
+        deadline.set(Instant.now().plusSeconds(1200));
+        status.set("GRADED");
+        assertThat(status(() -> events.record(student, scope, request(AttemptEventType.EXIT_ATTEMPTED, null, null)))).isEqualTo(409);
+        verify(audit, times(3)).recordEvent(any(), any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void theTraceTableAcceptsOnlyTheAttemptsOwnScopeAndKeepsItsHistory() {
+        var f = evaluation(1);
+        long pupil = student(f), peer = student(f);
+        long running = attempt(f, pupil, 1, "IN_PROGRESS", false, "now()+interval '20 minutes'");
+        long done = attempt(f, peer, 1, "GRADED", true, "now()+interval '20 minutes'");
+        sql.update("insert into evaluation_runtime.quotas(institution_id,max_rows,max_bytes) values(?,100000,100000000) on conflict do nothing", SCHOOL);
+        sql.execute("set session_replication_role = origin");
+        try {
+            trace(f, running, pupil, "TAB_HIDDEN");
+            assertThatThrownBy(() -> trace(f, running, peer, "TAB_HIDDEN")).hasMessageContaining("Attempt trace scope mismatch");
+            assertThatThrownBy(() -> trace(f, done, peer, "WINDOW_BLUR")).hasMessageContaining("requires an open attempt");
+            trace(f, done, peer, "ATTEMPT_SUBMITTED");
+            assertThatThrownBy(() -> trace(f, done, peer, "ATTEMPT_SUBMITTED"))
+                .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+            assertThatThrownBy(() -> sql.update("update evaluation_runtime.attempt_events set metadata='x' where attempt_id=?", running))
+                .hasMessageContaining("Retain attempt traces");
+            assertThatThrownBy(() -> sql.update("delete from evaluation_runtime.attempt_events where attempt_id=?", running))
+                .hasMessageContaining("Retain attempt traces");
+        } finally {
+            sql.execute("set session_replication_role = replica");
+        }
+    }
+
+    private void trace(Fixture f, long attempt, long account, String type) {
+        sql.update("""
+            insert into evaluation_runtime.attempt_events(institution_id,class_id,resource_id,delivery_id,revision_id,attempt_id,
+              account_id,event_type) values(?,?,?,?,?,?,?,?)""",
+            SCHOOL, CLASS, f.resource, f.delivery, f.revision, attempt, account, type);
+    }
+
+    private static RegisterAttemptEventRequest request(AttemptEventType type, AttemptTool tool, String source) {
+        return new RegisterAttemptEventRequest(type, null, tool, source);
+    }
+
+    private static int status(Runnable call) {
+        try {
+            call.run();
+        } catch (ResponseStatusException ex) {
+            return ex.getStatusCode().value();
+        }
+        throw new AssertionError("Se esperaba un rechazo");
     }
 
     private static com.morales.chemicallab.security.WhiteboardScope.Target section(long school, long clazz, boolean teacher) {
