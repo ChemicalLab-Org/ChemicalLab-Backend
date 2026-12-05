@@ -65,7 +65,8 @@ public class InstitutionalAdministration {
     }
 
     public record Access(boolean adopted, boolean enabled, boolean platform) {}
-    public record Roles(boolean schoolAdministrator, boolean teacher, boolean student, long teacherSchools) {}
+    public record Roles(boolean schoolAdministrator, boolean teacher, boolean student, long teacherSchools,
+                        String teacherSchoolName) {}
     public record AccountCommand(UUID operationId, String username, String displayName,
                                  @Email @Size(max=254) String email, String temporaryPassword) {}
     public record AccountReceipt(long membershipId, String username) {}
@@ -102,12 +103,16 @@ public class InstitutionalAdministration {
             select coalesce(bool_or(g.role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS','COORDINADOR_ACADEMICO')),false),
                    coalesce(bool_or(g.role='DOCENTE'),false),
                    coalesce(bool_or(g.role='ESTUDIANTE'),false),
-                   count(distinct m.institution_id) filter (where g.role='DOCENTE')
+                   count(distinct m.institution_id) filter (where g.role='DOCENTE'),
+                   case when count(distinct m.institution_id) filter (where g.role='DOCENTE') = 1
+                        then max(i.name) filter (where g.role='DOCENTE') end
             from evaluation_runtime.memberships m join user_accounts u on u.id=m.account_id
+            join evaluation_runtime.institutions i on i.id=m.institution_id
             join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
             cross join (select statement_timestamp() at) t
             where m.account_id=? and
-            """ + EvaluationRuntime.ROLE, (rs, n) -> new Roles(rs.getBoolean(1), rs.getBoolean(2), rs.getBoolean(3), rs.getLong(4)),
+            """ + EvaluationRuntime.ROLE, (rs, n) -> new Roles(rs.getBoolean(1), rs.getBoolean(2),
+                    rs.getBoolean(3), rs.getLong(4), rs.getString(5)),
             actor.userId());
     }
 
@@ -121,6 +126,32 @@ public class InstitutionalAdministration {
     }
 
     public record RosterSummary(long students, long createdEvaluations, long openEvaluations) {}
+    public record RosterStudent(long enrollmentId, String displayName, String username) {}
+
+    public InstitutionalEvaluationCatalog.Page<RosterStudent> rosterStudents(
+            SessionPrincipal actor, long institution, long clazz, long after, int limit) {
+        if (after < 0 || limit < 1 || limit > 100) throw invalid("Revisa la paginación.");
+        return available(actor, () -> {
+            lock(institution, false);
+            if (!runtime.rights(actor, institution, clazz).teacher()) throw denied();
+            var students = jdbc.query("""
+                with t as (select statement_timestamp() at)
+                select e.id, coalesce(n.display_name,u.username), u.username
+                from evaluation_runtime.enrollments e
+                join evaluation_runtime.memberships m on m.id=e.membership_id and m.institution_id=e.institution_id
+                join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
+                    and g.role='ESTUDIANTE'
+                join user_accounts u on u.id=m.account_id
+                left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
+                cross join t
+                where e.institution_id=? and e.class_id=? and e.id>? and %s and %s
+                order by e.id limit ?
+                """.formatted(EvaluationRuntime.ROLE, EvaluationRuntime.EPISODE),
+                (rs, n) -> new RosterStudent(rs.getLong(1), rs.getString(2), rs.getString(3)),
+                institution, clazz, after, limit + 1);
+            return InstitutionalEvaluationCatalog.page(students, limit, RosterStudent::enrollmentId);
+        });
+    }
 
     public RosterSummary rosterSummary(SessionPrincipal actor, long institution, long clazz) {
         return available(actor, () -> {

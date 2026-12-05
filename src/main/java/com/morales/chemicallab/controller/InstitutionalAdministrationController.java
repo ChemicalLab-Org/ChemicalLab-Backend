@@ -3,6 +3,7 @@ package com.morales.chemicallab.controller;
 import com.morales.chemicallab.security.SessionPrincipal;
 import com.morales.chemicallab.service.InstitutionalAdministration;
 import com.morales.chemicallab.service.InstitutionalAdministration.*;
+import com.morales.chemicallab.service.InstitutionalEvaluationCatalog;
 import com.morales.chemicallab.service.InstitutionalSupervision;
 import com.morales.chemicallab.service.AdministrationRuntimeContract;
 import com.morales.chemicallab.service.InstitutionalSupervision.Section;
@@ -76,6 +77,13 @@ public class InstitutionalAdministrationController {
     public ResponseEntity<RosterSummary> roster(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long institution, @PathVariable long clazz) {
         return fresh(admin.rosterSummary(actor, institution, clazz));
+    }
+
+    @GetMapping("/institutions/{institution}/classes/{clazz}/roster/v1/students")
+    public ResponseEntity<InstitutionalEvaluationCatalog.Page<RosterStudent>> rosterStudents(
+            @AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution, @PathVariable long clazz,
+            @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "20") int limit) {
+        return fresh(admin.rosterStudents(actor, institution, clazz, after, limit));
     }
 
     @PostMapping("/institutions/{institution}/classes/{clazz}/roster/v1/students")
