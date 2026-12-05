@@ -14,6 +14,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.security.SecureRandom;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
@@ -28,6 +29,9 @@ import java.util.function.Supplier;
 @Service
 @RequiredArgsConstructor
 public class InstitutionalAdministration {
+    private static final SecureRandom CLASS_CODE_RANDOM = new SecureRandom();
+    private static final String CLASS_CODE_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    private static final String CLASS_CODE_DIGITS = "23456789";
     static final String ACADEMIC = "evaluation_runtime.";
     static final String ADMIN = "administration_runtime.";
     private static final String ADMINS = """
@@ -68,7 +72,7 @@ public class InstitutionalAdministration {
     public record NewAccount(String username, String displayName) {}
     public record CreatedMember(long membershipId, String username, String temporaryPassword) {}
     public record Page(List<Map<String,Object>> items, Long nextAfter) {}
-    public record NewClass(long periodId, String code, Object grade, Object section) {}
+    public record NewClass(long periodId, Object grade, Object section) {}
     public record NewPeriod(String name, Instant from, Instant until) {}
     public record NewEpisode(long classId, long membershipId, Instant until) {}
     public record NewTeaching(long classId, long membershipId, Instant until, Teaching faculty) {}
@@ -581,12 +585,33 @@ public class InstitutionalAdministration {
                 select exists(select 1 from evaluation_runtime.periods where id=? and institution_id=?
                     and open and valid_until>statement_timestamp())
                 """, request.periodId(), institution)) throw denied();
-            long clazz = id("""
-                insert into evaluation_runtime.classes(institution_id,period_id,code,name) values(?,?,?,?) returning id
-                """, institution, request.periodId(), label(request.code(), 64), name);
+            long clazz = insertClass(institution, request.periodId(), name);
             evidence(actor, institution, "CLASS_CREATED", "AcademicClass", clazz, null);
             return clazz;
         });
+    }
+
+    private long insertClass(long institution, long period, String name) {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            var generated = new StringBuilder(6);
+            for (int pair = 0; pair < 3; pair++) {
+                generated.append(CLASS_CODE_LETTERS.charAt(CLASS_CODE_RANDOM.nextInt(CLASS_CODE_LETTERS.length())));
+                generated.append(CLASS_CODE_DIGITS.charAt(CLASS_CODE_RANDOM.nextInt(CLASS_CODE_DIGITS.length())));
+            }
+            String code = generated.toString();
+            // The institution lock does not serialize creations in different schools.
+            boolean locked = Boolean.TRUE.equals(jdbc.queryForObject("""
+                select pg_try_advisory_xact_lock(hashtextextended('chemical-lab/class-code/'||?,0))
+                """, Boolean.class, code));
+            if (!locked) continue;
+            var rows = jdbc.queryForList("""
+                insert into evaluation_runtime.classes(institution_id,period_id,code,name)
+                select ?,?,?,? where not exists (select 1 from evaluation_runtime.classes where upper(code)=?)
+                on conflict (period_id,code) do nothing returning id
+                """, Long.class, institution, period, code, name, code);
+            if (!rows.isEmpty()) return rows.get(0);
+        }
+        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "No se pudo generar un código de sección. Inténtalo de nuevo.");
     }
 
     public void close(SessionPrincipal actor, long institution, long target, boolean period) {
@@ -610,7 +635,18 @@ public class InstitutionalAdministration {
         String table = faculty == null ? "enrollments" : "teaching";
         String type = faculty == null ? "Enrollment" : "TeachingAssignment";
         String role = faculty == null ? "ESTUDIANTE" : "DOCENTE";
-        if (request.until() == null || !request.until().isAfter(runtime.now())) throw invalid("Indica una fecha de fin futura.");
+        var closes = jdbc.queryForList("""
+            select p.valid_until from evaluation_runtime.classes c
+            join evaluation_runtime.periods p on p.id=c.period_id and p.institution_id=c.institution_id
+            join evaluation_runtime.institutions i on i.id=c.institution_id
+            cross join (select statement_timestamp() at) t
+            where c.id=? and c.institution_id=? and %s
+            """.formatted(EvaluationRuntime.CLASS), Timestamp.class, clazz, institution);
+        if (closes.isEmpty()) throw denied();
+        Instant periodEnd = closes.get(0).toInstant();
+        Instant until = request.until() == null ? periodEnd : request.until();
+        if (!until.isAfter(runtime.now())) throw invalid("Indica una fecha de fin futura.");
+        if (until.isAfter(periodEnd)) throw invalid("La fecha de fin debe ser igual o anterior al cierre del período.");
         // The scope lock serializes writers and prevents re-admitting an enrolled account.
         if (faculty == null && exists("""
             select exists(select 1 from evaluation_runtime.enrollments where institution_id=? and class_id=? and membership_id=?)
@@ -619,7 +655,7 @@ public class InstitutionalAdministration {
         String value = faculty == null ? "u.id" : "?";
         var args = new java.util.ArrayList<Object>();
         if (faculty != null) args.add(faculty.name());
-        args.addAll(List.of(Timestamp.from(request.until()), clazz, institution, membership, role));
+        args.addAll(List.of(Timestamp.from(until), clazz, institution, membership, role, Timestamp.from(until)));
         long episode = id("""
             insert into evaluation_runtime.%s(institution_id,class_id,membership_id,%s,valid_from,valid_until)
             select m.institution_id,c.id,m.id,%s,t.at,least(?,p.valid_until,m.valid_until,g.valid_until)
@@ -629,7 +665,7 @@ public class InstitutionalAdministration {
             join user_accounts u on u.id=m.account_id
             join evaluation_runtime.roles g on g.membership_id=m.id
             cross join (select statement_timestamp() at) t
-            where c.id=? and i.id=? and m.id=? and g.role=? and %s and %s returning id
+            where c.id=? and i.id=? and m.id=? and g.role=? and t.at<? and %s and %s returning id
             """.formatted(table, column, value, EvaluationRuntime.ROLE, EvaluationRuntime.CLASS), args.toArray());
         evidence(actor, institution, faculty == null ? "ENROLLMENT_CREATED" : "TEACHING_ASSIGNED", type, episode, membership);
         return episode;

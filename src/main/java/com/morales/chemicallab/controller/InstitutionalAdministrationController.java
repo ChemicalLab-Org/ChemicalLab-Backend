@@ -136,6 +136,12 @@ public class InstitutionalAdministrationController {
         return fresh(supervision.list(actor, institution, section, library, after, limit));
     }
 
+    @GetMapping(INSTITUTION + "/eligible-members")
+    public ResponseEntity<Page> eligibleMembers(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution,
+            @RequestParam String role, @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "20") int limit) {
+        return fresh(supervision.eligibleMembers(actor, institution, role, after, limit));
+    }
+
     @GetMapping(INSTITUTION + "/school-status")
     public ResponseEntity<SchoolStatus> schoolStatus(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution) {
         return fresh(admin.schoolStatus(actor, institution));

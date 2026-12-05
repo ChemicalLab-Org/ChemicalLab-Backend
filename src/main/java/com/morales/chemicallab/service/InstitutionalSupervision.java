@@ -60,7 +60,7 @@ public class InstitutionalSupervision {
                     where institution_id=? and id>?
                     """;
                 case CLASSES -> """
-                    select c.id,c.code,c.name,c.period_id,p.name period,c.active,
+                    select c.id,c.code,c.name,c.period_id,p.name period,p.valid_until period_end,c.active,
                       (c.active and p.open and statement_timestamp()>=p.valid_from and statement_timestamp()<p.valid_until) effective
                     from evaluation_runtime.classes c join evaluation_runtime.periods p on p.id=c.period_id
                     where c.institution_id=? and c.id>?
@@ -91,6 +91,22 @@ public class InstitutionalSupervision {
                     ) v on true where r.institution_id=? and r.id>?
                     """.formatted(library.schema, library == Library.CONTENT ? "title" : "payload->>'title'");
             }, after, limit, "id", institution));
+    }
+
+    public Page eligibleMembers(SessionPrincipal actor, long institution, String role, long after, int limit) {
+        if (!"ESTUDIANTE".equals(role) && !"DOCENTE".equals(role)) {
+            throw InstitutionalAdministration.invalid("Selecciona el rol de alumno o docente.");
+        }
+        return administration.scoped(actor, institution, false, InstitutionalAdministration.Capability.ACADEMIC, admin ->
+            administration.page("""
+                select m.id, coalesce(n.display_name,u.username) name, u.username
+                from evaluation_runtime.memberships m
+                join user_accounts u on u.id=m.account_id
+                join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
+                left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
+                cross join (select statement_timestamp() at) t
+                where m.institution_id=? and g.role=? and %s and m.id>?
+                """.formatted(EvaluationRuntime.ROLE), after, limit, "m.id", institution, role));
     }
 
     public Map<String,Object> summary(SessionPrincipal actor, long institution) {

@@ -141,6 +141,11 @@ public class AgreementReviews {
         if ((input.result() == FamilyResult.VERIFIED) != (input.basis() != null)) {
             throw failure(HttpStatus.BAD_REQUEST, "Indica de quién procede la autorización verificada.");
         }
+        boolean existing = sql.sql("""
+                SELECT EXISTS (SELECT 1 FROM agreement_runtime.current_family_cases
+                    WHERE institution_id=:school AND membership_id=:member AND purpose='ACADEMIC_PARTICIPATION')
+                """).param("school", institution).param("member", membership).query(Boolean.class).single();
+        if (!existing) throw failure(HttpStatus.CONFLICT, "El alumno no tiene un caso de autorización registrado.");
         var basis = input.basis() == null ? null : input.basis().name();
         if (recorded("family_cases", "recorded_by", actor, input.requestId())) {
             return replay(FAMILY_HISTORY, institution, membership, "recorded_by", actor,
