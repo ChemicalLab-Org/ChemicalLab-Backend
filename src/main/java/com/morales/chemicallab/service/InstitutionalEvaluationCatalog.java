@@ -35,7 +35,13 @@ public class InstitutionalEvaluationCatalog {
     public record ReviewSummary(long attempts, long graded, BigDecimal average, BigDecimal averagePercentage,
                                 BigDecimal highest, BigDecimal lowest, long approved, long failed) {}
     public record RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
-                              String title, boolean canEdit, boolean canPublish, boolean canAssign) {}
+                              String title, boolean canEdit, boolean canPublish, boolean canAssign,
+                              boolean canCreateSuccessor) {
+        public RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
+                           String title, boolean canEdit, boolean canPublish, boolean canAssign) {
+            this(revisionId, evaluationId, version, revisionNumber, status, title, canEdit, canPublish, canAssign, false);
+        }
+    }
 
     private record CandidateDelivery(Delivery delivery, Long attempt) {}
     private record CandidateAttempt(AttemptRow item, long account) {}

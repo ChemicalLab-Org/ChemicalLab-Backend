@@ -132,6 +132,9 @@ public class EvaluationRuntimeCatalog {
                   select v.id,v.resource_id,v.version,v.revision_number,v.status,v.payload->'resource'->>'title' title,
                     v.status='DRAFT' and (owner.author and owner.origin or 'EDIT_DRAFT'=any(g.faculties)) edit,
                     v.status='DRAFT' and (owner.author and owner.origin or 'PUBLISH'=any(g.faculties)) publish,
+                    v.status='PUBLISHED' and (owner.author and owner.origin or 'EDIT_DRAFT'=any(g.faculties))
+                    and not exists(select 1 from evaluation_runtime.revisions next
+                        where next.resource_id=s.id and next.revision_number>v.revision_number) successor,
                     v.status='PUBLISHED' and ? and (owner.author or 'ASSIGN'=any(g.faculties)) assign,
                     exists(select 1 from evaluation_runtime.deliveries d where d.revision_id=v.id and d.class_id=?) assigned,
                     exists(select 1 from evaluation_runtime.deliveries w where w.resource_id=s.id)
@@ -145,10 +148,10 @@ public class EvaluationRuntimeCatalog {
                     and x.valid_from<=statement_timestamp() and statement_timestamp()<x.valid_until) faculties) g
                   where s.institution_id=? and v.id>?
                 )
-                select id,resource_id,version,revision_number,status,title,edit,publish,assign and not assigned and not closed
-                from selected where edit or publish or assign order by id limit ?
+                select id,resource_id,version,revision_number,status,title,edit,publish,assign and not assigned and not closed,successor
+                from selected where edit or publish or assign or successor order by id limit ?
                 """,(rs,n)->new RevisionRow(rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getInt(4),rs.getString(5),
-                rs.getString(6),rs.getBoolean(7),rs.getBoolean(8),rs.getBoolean(9)),rights.teacher(),clazz,rights.teacher(),rights.membership(),actor.userId(),
+                rs.getString(6),rs.getBoolean(7),rs.getBoolean(8),rs.getBoolean(9),rs.getBoolean(10)),rights.teacher(),clazz,rights.teacher(),rights.membership(),actor.userId(),
                 clazz,rights.membership(),institution,after,limit+1),limit,RevisionRow::revisionId);
         });
     }
