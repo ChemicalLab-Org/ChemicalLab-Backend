@@ -33,6 +33,15 @@ public class InstitutionalWhiteboardAccess {
     @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW, timeout = 2)
     public void observe(SessionPrincipal actor, Target target, boolean live) {
         var scope = target.scope();
+        if (target.section()) {
+            // Avisos de la sección: docente de la sección o alumno con matrícula vigente en ella (mismo colegio).
+            boolean member = Boolean.TRUE.equals(jdbc.queryForObject(EvaluationRuntime.RIGHTS + """
+                select exists(select 1 from rights r where r.institution_id=? and r.class_id=?
+                  and case when ? then r.teacher else r.student end)
+                """, Boolean.class, actor.userId(), scope.institution(), scope.clazz(), scope.teacher()));
+            if (!member) throw new AccessDeniedException("BOARD_ACCESS_LOST");
+            return;
+        }
         // One statement for the scope, effective rights, admission episode and board status.
         boolean allowed = Boolean.TRUE.equals(jdbc.queryForObject(EvaluationRuntime.RIGHTS + """
             select exists(select 1 from rights r

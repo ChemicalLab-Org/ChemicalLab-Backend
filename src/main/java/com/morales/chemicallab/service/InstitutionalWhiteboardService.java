@@ -91,6 +91,7 @@ public class InstitutionalWhiteboardService {
             jdbc.update("insert into board_runtime.boards(board_id,institution_id,class_id,author_id,membership_id) values(?,?,?,?,?)",
                 board.getId(), scope.institution(), scope.clazz(), actor.userId(), membership);
             seal(actor, scope, id, board, Action.CREATE);
+            section(scope, board);
             return summary(board);
         });
     }
@@ -215,6 +216,7 @@ public class InstitutionalWhiteboardService {
             };
             seal(actor, scope, id, board, action);
             control(target, board, type, null);
+            section(scope, board);
             return summary(board);
         });
     }
@@ -264,6 +266,7 @@ public class InstitutionalWhiteboardService {
             board.setClosedBy(actor.username());
             seal(actor, scope, id, board, Action.CLOSE);
             control(target, board, SESSION_CLOSED, null);
+            section(scope, board);
             return summary(board);
         });
     }
@@ -352,6 +355,16 @@ public class InstitutionalWhiteboardService {
     private java.util.Optional<Long> institution(WhiteboardSession board) {
         return jdbc.queryForList("select institution_id from board_runtime.boards where board_id=?", Long.class, board.getId())
             .stream().findFirst();
+    }
+
+    /**
+     * Aviso al canal de la sección (docentes y alumnos matriculados) para que su lista se actualice sin recargar.
+     * Solo lleva la pizarra y su estado; se envía después de confirmar la transacción.
+     */
+    private void section(WhiteboardScope scope, WhiteboardSession board) {
+        broadcast.send(WhiteboardScope.sectionTopic(scope.institution(), scope.clazz()), java.util.Map.of(
+            "type", "SECTION_WHITEBOARDS_CHANGED", "boardId", board.getId(), "status", board.getStatus().name(),
+            "interactionEnabled", Boolean.TRUE.equals(board.getInteractionEnabled())));
     }
 
     private void control(Target target, WhiteboardSession board, WhiteboardControlEventType type, Long student) {

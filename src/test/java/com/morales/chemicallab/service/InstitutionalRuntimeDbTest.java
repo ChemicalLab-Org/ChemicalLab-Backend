@@ -23,12 +23,13 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 /**
- * Archivar o retirar en el runtime institucional nativo: sin intentos nuevos, el intento en curso conserva su
- * plazo (T05) y, sin intentos pendientes, el grupo queda cerrado para la revisión del alumno (18.6).
- * Usa una base desechable propia con los contratos reales evaluation-v1, content-v1 y closures-v1.
+ * Runtime institucional nativo sobre una base desechable propia con los contratos reales evaluation-v1, content-v1
+ * y closures-v1. Archivar o retirar: sin intentos nuevos, el intento en curso conserva su plazo (T05) y, sin intentos
+ * pendientes, el grupo queda cerrado para la revisión del alumno (18.6). Canal de pizarras de la sección: solo
+ * docentes de la sección y alumnos con matrícula vigente en ella.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
-class EvaluationRuntimeArchiveReviewDbTest {
+class InstitutionalRuntimeDbTest {
     private static final long SCHOOL = 1, CLASS = 1, TEACHER = 10;
     private String url, user, password, database;
     private SingleConnectionDataSource source;
@@ -183,6 +184,50 @@ class EvaluationRuntimeArchiveReviewDbTest {
         } finally {
             when(runtime.rights(any(), anyLong(), anyLong())).thenReturn(new EvaluationRuntime.Rights(1, true, false, false, false));
         }
+    }
+
+    @Test
+    void theSectionWhiteboardChannelAdmitsOnlyItsTeachersAndCurrentlyEnrolledStudents() {
+        var access = new InstitutionalWhiteboardAccess(sql, runtime, mock(WhiteboardRuntimeContract.class));
+        var f = evaluation(1);
+        long pupil = student(f);
+        long other = CLASS + 1;
+        sql.update("""
+            insert into evaluation_runtime.classes(id,institution_id,period_id,code,name) overriding system value
+            values(?,?,1,'B1','Química · 2.º B') on conflict do nothing""", other, SCHOOL);
+        sql.update("insert into evaluation_runtime.institutions(id,name) overriding system value values(2,'Otro colegio') on conflict do nothing");
+        sql.update("""
+            insert into evaluation_runtime.periods(id,institution_id,name,valid_from,valid_until) overriding system value
+            values(2,2,'2026',now()-interval '30 days',now()+interval '300 days') on conflict do nothing""");
+        sql.update("""
+            insert into evaluation_runtime.classes(id,institution_id,period_id,code,name) overriding system value
+            values(3,2,2,'A1','Química · 2.º A') on conflict do nothing""");
+
+        access.observe(actor(pupil), section(SCHOOL, CLASS, false), true);
+        for (var denied : java.util.List.of(section(SCHOOL, other, false), section(2, 3, false), section(SCHOOL, CLASS, true))) {
+            assertThatThrownBy(() -> access.observe(actor(pupil), denied, true))
+                .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+        }
+        // La matrícula terminada retira el acceso al canal.
+        sql.update("update evaluation_runtime.enrollments set ended_at=now() where account_id=?", pupil);
+        assertThatThrownBy(() -> access.observe(actor(pupil), section(SCHOOL, CLASS, false), true))
+            .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+
+        // El docente necesita enseñar en esa sección.
+        assertThatThrownBy(() -> access.observe(actor(TEACHER), section(SCHOOL, CLASS, true), true))
+            .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+        long membership = sql.queryForObject("select id from evaluation_runtime.memberships where account_id=?", Long.class, TEACHER);
+        sql.update("""
+            insert into evaluation_runtime.teaching(institution_id,class_id,membership_id,faculty,valid_from,valid_until)
+            values(?,?,?,'RESPONSABLE',now()-interval '30 days',now()+interval '300 days')""", SCHOOL, CLASS, membership);
+        access.observe(actor(TEACHER), section(SCHOOL, CLASS, true), true);
+        assertThatThrownBy(() -> access.observe(actor(TEACHER), section(SCHOOL, other, true), true))
+            .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+    }
+
+    private static com.morales.chemicallab.security.WhiteboardScope.Target section(long school, long clazz, boolean teacher) {
+        return new com.morales.chemicallab.security.WhiteboardScope.Target(
+            new com.morales.chemicallab.security.WhiteboardScope(school, clazz, teacher), 0);
     }
 
     private record Fixture(long resource, long revision, long delivery) {}
