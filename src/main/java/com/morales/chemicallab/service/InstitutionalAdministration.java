@@ -70,6 +70,7 @@ public class InstitutionalAdministration {
     public record AccountCommand(UUID operationId, String username, String displayName,
                                  @Email @Size(max=254) String email, String temporaryPassword) {}
     public record AccountReceipt(long membershipId, String username) {}
+    public record UsernameAvailability(boolean available) {}
     public record NewAccount(String username, String displayName) {}
     public record CreatedMember(long membershipId, String username, String temporaryPassword) {}
     public record Page(List<Map<String,Object>> items, Long nextAfter) {}
@@ -128,26 +129,27 @@ public class InstitutionalAdministration {
     public record RosterSummary(long students, long createdEvaluations, long openEvaluations) {}
     public record RosterStudent(long enrollmentId, String displayName, String username) {}
 
+    private static final String ROSTER_STUDENTS = """
+        with t as (select statement_timestamp() at)
+        select e.id, m.id membership_id, coalesce(n.display_name,u.username) display_name, u.username
+        from evaluation_runtime.enrollments e
+        join evaluation_runtime.memberships m on m.id=e.membership_id and m.institution_id=e.institution_id
+        join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
+            and g.role='ESTUDIANTE'
+        join user_accounts u on u.id=m.account_id
+        left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
+        cross join t
+        where e.institution_id=? and e.class_id=? and %s and %s
+        """.formatted(EvaluationRuntime.ROLE, EvaluationRuntime.EPISODE);
+
     public InstitutionalEvaluationCatalog.Page<RosterStudent> rosterStudents(
             SessionPrincipal actor, long institution, long clazz, long after, int limit) {
         if (after < 0 || limit < 1 || limit > 100) throw invalid("Revisa la paginación.");
         return available(actor, () -> {
             lock(institution, false);
             if (!runtime.rights(actor, institution, clazz).teacher()) throw denied();
-            var students = jdbc.query("""
-                with t as (select statement_timestamp() at)
-                select e.id, coalesce(n.display_name,u.username), u.username
-                from evaluation_runtime.enrollments e
-                join evaluation_runtime.memberships m on m.id=e.membership_id and m.institution_id=e.institution_id
-                join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
-                    and g.role='ESTUDIANTE'
-                join user_accounts u on u.id=m.account_id
-                left join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
-                cross join t
-                where e.institution_id=? and e.class_id=? and e.id>? and %s and %s
-                order by e.id limit ?
-                """.formatted(EvaluationRuntime.ROLE, EvaluationRuntime.EPISODE),
-                (rs, n) -> new RosterStudent(rs.getLong(1), rs.getString(2), rs.getString(3)),
+            var students = jdbc.query(ROSTER_STUDENTS + " and e.id>? order by e.id limit ?",
+                (rs, n) -> new RosterStudent(rs.getLong("id"), rs.getString("display_name"), rs.getString("username")),
                 institution, clazz, after, limit + 1);
             return InstitutionalEvaluationCatalog.page(students, limit, RosterStudent::enrollmentId);
         });
@@ -177,9 +179,44 @@ public class InstitutionalAdministration {
     public AccountReceipt createStudent(SessionPrincipal actor, long institution, long clazz, AccountCommand input) {
         return available(actor, () -> {
             lock(institution, true);
-            if (!runtime.rights(actor, institution, clazz).teacher() || rolesForActor(actor).teacherSchools() != 1) throw denied();
+            requireRosterTeacher(actor, institution, clazz);
             return provision(actor, institution, clazz, MemberRole.ESTUDIANTE, input);
         });
+    }
+
+    public UsernameAvailability rosterUsername(SessionPrincipal actor, long institution, long clazz, String username) {
+        return available(actor, () -> {
+            lock(institution, false);
+            requireRosterTeacher(actor, institution, clazz);
+            validateUsername(username);
+            return new UsernameAvailability(!exists("select exists(select 1 from user_accounts where username=?)", username));
+        });
+    }
+
+    public AccountReceipt resetRosterStudent(SessionPrincipal actor, long institution, long clazz, long enrollment,
+                                              AccountCommand command) {
+        return available(actor, () -> {
+            lock(institution, true);
+            long teacher = requireRosterTeacher(actor, institution, clazz);
+            long student = id("""
+                select membership_id from (
+                """ + ROSTER_STUDENTS + """
+                and e.id=? and not exists (
+                    select 1 from evaluation_runtime.roles privileged
+                    where privileged.membership_id=m.id and privileged.institution_id=m.institution_id
+                        and privileged.role<>'ESTUDIANTE' and privileged.revoked_at is null
+                        and (privileged.valid_until is null or privileged.valid_until>t.at)
+                )
+                ) student
+                """, institution, clazz, enrollment);
+            return resetMemberPassword(actor, institution, student, command, teacher, false, enrollment);
+        });
+    }
+
+    private long requireRosterTeacher(SessionPrincipal actor, long institution, long clazz) {
+        var rights = runtime.rights(actor, institution, clazz);
+        if (!rights.teacher() || rolesForActor(actor).teacherSchools() != 1) throw denied();
+        return rights.membership();
     }
 
     AccountReceipt provision(SessionPrincipal actor, long institution, long clazz, MemberRole role, AccountCommand input) {
@@ -392,7 +429,7 @@ public class InstitutionalAdministration {
 
     public AccountReceipt resetSchoolMember(SessionPrincipal actor, long institution, long membership, AccountCommand request) {
         return scoped(actor, institution, true, Capability.USERS, actorMember ->
-                resetMemberPassword(actor, institution, membership, request, actorMember, false));
+                resetMemberPassword(actor, institution, membership, request, actorMember, false, null));
     }
 
     public AccountReceipt recoverSchoolDelivery(SessionPrincipal actor, long institution, UUID creation, AccountCommand request) {
@@ -402,12 +439,13 @@ public class InstitutionalAdministration {
                 where operation_id=? and institution_id=? and actor_id=? and class_id=0 and role in ('DOCENTE','ESTUDIANTE')
                 """, Long.class, creation, institution, actor.userId());
             if (members.isEmpty()) throw conflict("No hay un alta confirmada para esta entrega.");
-            return resetMemberPassword(actor, institution, members.get(0), request, actorMember, true);
+            return resetMemberPassword(actor, institution, members.get(0), request, actorMember, true, null);
         });
     }
 
     private AccountReceipt resetMemberPassword(SessionPrincipal actor, long institution, long membership,
-                                               AccountCommand request, long actorMember, boolean pendingDelivery) {
+                                               AccountCommand request, long actorMember, boolean pendingDelivery,
+                                               Long enrollment) {
         restrictMember(institution,membership,actorMember);
         if (request.operationId()==null || !PasswordPolicy.valid(request.temporaryPassword())) throw invalid("Indica una contraseña temporal válida.");
         long account = id("""
@@ -441,7 +479,11 @@ public class InstitutionalAdministration {
             users.saveAndFlush(user);
             jdbc.update("insert into administration_runtime.ordinary_recoveries values(?,?,?,?)",
                     request.operationId(),institution,membership,actor.userId());
-            evidence(actor,institution,"ORDINARY_PASSWORD_RESET","InstitutionMembership",membership,membership);
+            if (enrollment != null) {
+                evidence(actor, institution, "TEACHER_PASSWORD_RESET", "Enrollment", enrollment, membership);
+            } else {
+                evidence(actor, institution, "ORDINARY_PASSWORD_RESET", "InstitutionMembership", membership, membership);
+            }
         }
         return new AccountReceipt(membership,user.getUsername());
     }
@@ -456,9 +498,7 @@ public class InstitutionalAdministration {
 
     private CreatedMember createMember(SessionPrincipal actor, long institution, NewAccount request, String temporary, String email) {
         String username = request.username();
-        if (username == null || !username.matches("[\\p{L}0-9][\\p{L}\\p{M}0-9._-]{2,63}")) {
-            throw invalid("Usa un identificador nuevo de 3 a 64 caracteres sin espacios.");
-        }
+        validateUsername(username);
         String name = label(request.displayName(), 200);
         var accounts = jdbc.queryForList("""
             insert into user_accounts(username,email,password,role,active,temporary_password,credentials_version,created_at)
@@ -474,6 +514,12 @@ public class InstitutionalAdministration {
         jdbc.update("insert into administration_runtime.member_names values(?,?,?)", membership, institution, name);
         evidence(actor, institution, "MEMBERSHIP_CREATED", "InstitutionMembership", membership, membership);
         return new CreatedMember(membership, username, temporary);
+    }
+
+    private static void validateUsername(String username) {
+        if (username == null || !username.matches("[\\p{L}0-9][\\p{L}\\p{M}0-9._-]{2,63}")) {
+            throw invalid("Usa un identificador nuevo de 3 a 64 caracteres sin espacios.");
+        }
     }
 
     public record Rename(String displayName) {}

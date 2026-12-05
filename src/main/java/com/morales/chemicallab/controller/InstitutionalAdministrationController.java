@@ -92,6 +92,21 @@ public class InstitutionalAdministrationController {
         return fresh(admin.createStudent(actor, institution, clazz, command));
     }
 
+    public record UsernameCheck(String username) {}
+
+    @PostMapping("/institutions/{institution}/classes/{clazz}/roster/v1/username-availability")
+    public ResponseEntity<UsernameAvailability> rosterUsername(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @PathVariable long clazz, @RequestBody UsernameCheck check) {
+        return fresh(admin.rosterUsername(actor, institution, clazz, check.username()));
+    }
+
+    @PostMapping("/institutions/{institution}/classes/{clazz}/roster/v1/students/{enrollment}/temporary-password")
+    public ResponseEntity<AccountReceipt> resetRosterStudent(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @PathVariable long clazz, @PathVariable long enrollment,
+            @Valid @RequestBody AccountCommand command) {
+        return fresh(admin.resetRosterStudent(actor, institution, clazz, enrollment, command));
+    }
+
     @GetMapping(SCOPES + "/institutions")
     public ResponseEntity<Page> institutions(@AuthenticationPrincipal SessionPrincipal actor,
             @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "20") int limit) {

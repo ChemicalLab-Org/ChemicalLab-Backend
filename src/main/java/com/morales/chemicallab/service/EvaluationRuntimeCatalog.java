@@ -100,6 +100,29 @@ public class EvaluationRuntimeCatalog {
         });
     }
 
+    ReviewSummary reviewSummary(SessionPrincipal actor, long institution, long clazz, long evaluation) {
+        return runtime.unit(actor, institution, null, false, null, () -> {
+            require(runtime.rights(actor, institution, clazz).teacher());
+            return jdbc.queryForObject("""
+                with t as (select statement_timestamp() at), scoped_attempts as (
+                    select case when a.status='GRADED' then a.final_score end score
+                    from evaluation_runtime.attempts a
+                    join evaluation_runtime.recipients r on r.id=a.recipient_id
+                    %s
+                    where a.institution_id=? and a.class_id=? and a.evaluation_id=?
+                      and a.account_id<>? and a.status<>'IN_PROGRESS' and %s and %s
+                )
+                select count(*), count(score), round(avg(score),1), round(avg(score)*5,1),
+                    max(score), min(score), count(*) filter (where score>=12),
+                    count(*) filter (where score<12)
+                from scoped_attempts
+                """.formatted(RECIPIENT, ROLE, EPISODE),
+                (rs, n) -> new ReviewSummary(rs.getLong(1), rs.getLong(2), rs.getBigDecimal(3), rs.getBigDecimal(4),
+                    rs.getBigDecimal(5), rs.getBigDecimal(6), rs.getLong(7), rs.getLong(8)),
+                institution, clazz, evaluation, actor.userId());
+        });
+    }
+
     Page<RevisionRow> revisions(SessionPrincipal actor,long institution,long clazz,long after,int limit) {
         return runtime.unit(actor,institution,null,false,null,()->{
             var rights=runtime.rights(actor,institution,clazz);

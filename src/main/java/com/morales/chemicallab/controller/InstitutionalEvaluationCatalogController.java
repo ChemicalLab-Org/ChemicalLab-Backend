@@ -45,6 +45,12 @@ public class InstitutionalEvaluationCatalogController {
         return noStore(catalog.attempts(actor, institutionId, classId, null, true, after, limit));
     }
 
+    @GetMapping(CLASS + "/evaluations/{evaluationId}/review-summary")
+    public ResponseEntity<ReviewSummary> reviewSummary(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institutionId, @PathVariable long classId, @PathVariable long evaluationId) {
+        return noStore(catalog.reviewSummary(actor, institutionId, classId, evaluationId));
+    }
+
     @GetMapping(CLASS + "/enrollments")
     public ResponseEntity<Page<EnrollmentRow>> enrollments(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long institutionId, @PathVariable long classId, @RequestParam(defaultValue = "0") long after,

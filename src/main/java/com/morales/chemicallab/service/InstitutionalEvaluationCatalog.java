@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.sql.Timestamp;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,6 +32,8 @@ public class InstitutionalEvaluationCatalog {
     public record AttemptRow(long attemptId, long evaluationId, long revisionId, long deliveryId, String title,
                              String status, int attemptNumber, String student, boolean gradeClosed) {}
     public record EnrollmentRow(long enrollmentId, String student) {}
+    public record ReviewSummary(long attempts, long graded, BigDecimal average, BigDecimal averagePercentage,
+                                BigDecimal highest, BigDecimal lowest, long approved, long failed) {}
     public record RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
                               String title, boolean canEdit, boolean canPublish, boolean canAssign) {}
 
@@ -99,6 +102,11 @@ public class InstitutionalEvaluationCatalog {
             select * from rights where class_id>? and (student or teacher) order by class_id limit ?
             """, (rs, row) -> new ClassChoice(rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getString(4),
                 rs.getBoolean(5), rs.getBoolean(6)), actor.userId(), after, limit + 1), limit, ClassChoice::classId));
+    }
+
+    public ReviewSummary reviewSummary(SessionPrincipal actor, long institution, long clazz, long evaluation) {
+        if (!runtime.installed()) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return nativeCatalog.reviewSummary(actor, institution, clazz, evaluation);
     }
 
     public Page<Delivery> deliveries(SessionPrincipal actor, long institution, long clazz, long after, int limit) {
