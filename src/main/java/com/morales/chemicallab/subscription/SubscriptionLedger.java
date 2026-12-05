@@ -32,7 +32,7 @@ public class SubscriptionLedger implements InitializingBean {
     public record Operation(long id, String event, String outcome, OffsetDateTime recordedAt) {}
     record Contract(UUID ref, long institutionId, long actorId, long authorityId, String mode, String providerId,
                     String status, OffsetDateTime sentAt, OffsetDateTime cancelAt, OffsetDateTime closedAt,
-                    int attempts, Plan plan) {}
+                    int attempts, Plan plan, OffsetDateTime firstChargeAt, Long payer) {}
     record Notice(String kind, String resource, String requestId, int attempts) {}
 
     private static final String COLUMNS = """
@@ -59,6 +59,16 @@ public class SubscriptionLedger implements InitializingBean {
             WHERE institution_id=%s AND action<>'WITHDRAW' AND starts_at<=statement_timestamp()
               AND ends_at>statement_timestamp()
             """;
+    // Puente de continuidad: un pago preparado y autorizado cubre el día de su primer cobro mientras el proveedor
+    // acredita la cuota (hasta 2 días). Un rechazo o reversión registrado termina el puente de inmediato.
+    private static final String BRIDGE = """
+            SELECT 1 FROM subscription_runtime.contract f WHERE f.institution_id=%s AND f.provider_mode=:mode
+              AND f.first_charge_at IS NOT NULL AND f.closed_at IS NULL AND f.cancel_requested_at IS NULL
+              AND f.provider_status='authorized' AND f.first_charge_at<=statement_timestamp()
+              AND f.first_charge_at>statement_timestamp()-interval '2 days'
+              AND NOT EXISTS (SELECT 1 FROM subscription_runtime.invoice b WHERE b.contract_ref=f.ref
+                  AND b.status IN ('FAILED','REVERSED'))
+            """;
     private final JdbcClient sql;
     private final SubscriptionSettings settings;
     private final AgreementService agreements;
@@ -75,8 +85,10 @@ public class SubscriptionLedger implements InitializingBean {
     @Override
     public void afterPropertiesSet() {
         settings.validate(environment);
-        if (settings.enabled()) sql.sql("SELECT version FROM subscription_runtime.courtesy_version WHERE version=1")
-                .query(Integer.class).single();
+        if (settings.enabled()) {
+            sql.sql("SELECT version FROM subscription_runtime.courtesy_version WHERE version=1").query(Integer.class).single();
+            sql.sql("SELECT version FROM subscription_runtime.billing_version WHERE version=1").query(Integer.class).single();
+        }
     }
 
     public Options options(long actor, long after) {
@@ -129,7 +141,9 @@ public class SubscriptionLedger implements InitializingBean {
                     boolean active = rs.getBoolean("active");
                     boolean trial = rs.getBoolean("in_trial");
                     String provider = rs.getString("provider_status");
-                    String status = trialStart == null ? "AWAITING_ENABLEMENT" : trial ? "TRIAL"
+                    boolean prepared = trial && !closed && !closing && "authorized".equals(provider)
+                            && rs.getObject("first_charge_at") != null;
+                    String status = trialStart == null ? "AWAITING_ENABLEMENT" : prepared ? "PAYMENT_PREPARED" : trial ? "TRIAL"
                             : closed ? (paidUntil == null ? "EXPIRED" : "CANCELLED_PAID")
                             : closing ? "CANCELLATION_PENDING"
                             : paidUntil != null ? "PAID"
@@ -140,7 +154,7 @@ public class SubscriptionLedger implements InitializingBean {
                             : "EXPIRED";
                     String checkout = settings.paymentsEnabled() && "pending".equals(provider) && representative && active && !closing && rs.getLong("actor_id") == actor
                             ? rs.getString("checkout_url") : null;
-                    boolean canContract = settings.paymentsEnabled() && representative && active && trialStart != null && !trial && !rs.getBoolean("prepaid")
+                    boolean canContract = settings.paymentsEnabled() && representative && active && trialStart != null && !rs.getBoolean("prepaid")
                             && (closed || !closing && (rs.getObject("ref") == null || rs.getLong("actor_id") == actor
                                 && (provider == null || "pending".equals(provider))));
                     return new Overview(settings.mode().name(), school, rs.getString("name"), active,
@@ -239,7 +253,7 @@ public class SubscriptionLedger implements InitializingBean {
         return sql.sql("""
                 SELECT i.name,%s administrative_status,
                     CASE WHEN s.trial_end>statement_timestamp() THEN 'TRIAL'
-                         WHEN EXISTS (%s) THEN 'PAID'
+                         WHEN EXISTS (%s) OR EXISTS (%s) THEN 'PAID'
                          WHEN active_courtesy.until IS NOT NULL THEN 'COURTESY'
                          ELSE 'NONE' END term, active_courtesy.until courtesy_until,
                     (SELECT min(starts_at) FROM subscription_runtime.current_courtesy
@@ -249,7 +263,7 @@ public class SubscriptionLedger implements InitializingBean {
                 LEFT JOIN subscription_runtime.school s ON s.institution_id=i.id
                 CROSS JOIN LATERAL (SELECT (%s) until) active_courtesy
                 WHERE i.id=:school
-                """.formatted(PLATFORM_ADMINISTRATIVE_STATUS, PAID.formatted("i.id"), COURTESY.formatted("i.id")))
+                """.formatted(PLATFORM_ADMINISTRATIVE_STATUS, PAID.formatted("i.id"), BRIDGE.formatted("i.id"), COURTESY.formatted("i.id")))
                 .param("school", school).param("mode", settings.mode().name()).query(PlatformAccess.class).single();
     }
 
@@ -263,9 +277,9 @@ public class SubscriptionLedger implements InitializingBean {
         }
         if (!sql.sql("""
                 SELECT EXISTS (SELECT 1 FROM subscription_runtime.school s JOIN evaluation_runtime.institutions i
-                    ON i.id=s.institution_id WHERE i.active AND s.institution_id=:school AND s.trial_end<=statement_timestamp())
+                    ON i.id=s.institution_id WHERE i.active AND s.institution_id=:school AND s.trial_start IS NOT NULL)
                 """).param("school", school).query(Boolean.class).single()) {
-            throw error(HttpStatus.CONFLICT, "La contratación se habilita al terminar la prueba de una institución activa.");
+            throw error(HttpStatus.CONFLICT, "La contratación se habilita cuando la institución activa inicia su prueba.");
         }
         var existing = open(school);
         if (existing != null) {
@@ -283,8 +297,10 @@ public class SubscriptionLedger implements InitializingBean {
             throw error(HttpStatus.CONFLICT, "Hay un período pagado pendiente de consumo.");
         }
         var ref = sql.sql("""
-                INSERT INTO subscription_runtime.contract(institution_id,plan_version,actor_id,authority_id,provider_mode)
-                SELECT :school,plan_version,:actor,:authority,:mode FROM subscription_runtime.school WHERE institution_id=:school
+                INSERT INTO subscription_runtime.contract(institution_id,plan_version,actor_id,authority_id,provider_mode,first_charge_at)
+                SELECT :school,plan_version,:actor,:authority,:mode,
+                       CASE WHEN trial_end>clock_timestamp()+interval '1 hour' THEN trial_end END
+                FROM subscription_runtime.school WHERE institution_id=:school
                 RETURNING ref
                 """).param("school", school).param("actor", actor).param("authority", authority)
                 .param("mode", settings.mode().name()).query(UUID.class).single();
@@ -321,11 +337,18 @@ public class SubscriptionLedger implements InitializingBean {
     }
 
     @Transactional
-    void observeContract(Contract contract, String id, String status, OffsetDateTime version, String checkout, OffsetDateTime next) {
+    void observeContract(Contract contract, String id, String status, OffsetDateTime version, String checkout, OffsetDateTime next,
+                         Long payer) {
         lock(contract.institutionId());
         var previous = contract(contract.ref());
+        // Contratos anteriores a v3: el pagador ya verificado se completa una vez aunque la versión remota no cambie.
+        sql.sql("""
+                UPDATE subscription_runtime.contract SET provider_payer=CAST(:payer AS bigint)
+                WHERE ref=:ref AND provider_id=:id AND provider_payer IS NULL AND CAST(:payer AS bigint) IS NOT NULL
+                """).param("ref", contract.ref()).param("id", id).param("payer", payer, java.sql.Types.BIGINT).update();
         int updated = sql.sql("""
                 UPDATE subscription_runtime.contract SET provider_id=:id,provider_status=:status,provider_modified=:version,
+                    provider_payer=coalesce(provider_payer,CAST(:payer AS bigint)),
                     checkout_url=:checkout,next_charge=:next,closed_at=CASE WHEN :status='cancelled' THEN
                         coalesce(closed_at,clock_timestamp()) ELSE closed_at END
                 WHERE ref=:ref AND (provider_id IS NULL OR provider_id=:id)
@@ -333,9 +356,23 @@ public class SubscriptionLedger implements InitializingBean {
                       (provider_modified=:version AND :status='cancelled' AND provider_status<>'cancelled'))
                   AND (closed_at IS NULL OR :status='cancelled')
                 """).param("ref", contract.ref()).param("id", id).param("status", status).param("version", version)
-                .param("checkout", checkout).param("next", next, java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
+                .param("checkout", checkout).param("next", next, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("payer", payer, java.sql.Types.BIGINT).update();
         if (updated != 0 && !status.equals(previous.status())) {
             audit(contract.institutionId(), null, contract.ref(), "RECURRENCE_STATE", status);
+        }
+    }
+
+    /** El proveedor no respetó la fecha del primer cobro: se cancela la autorización sin exponer su checkout. */
+    @Transactional
+    void rejectFirstCharge(Contract contract) {
+        lock(contract.institutionId());
+        if (sql.sql("""
+                UPDATE subscription_runtime.contract SET cancel_requested_at=clock_timestamp(),reconcile_at=clock_timestamp(),
+                    checkout_url=NULL
+                WHERE ref=:ref AND cancel_requested_at IS NULL AND closed_at IS NULL
+                """).param("ref", contract.ref()).update() != 0) {
+            audit(contract.institutionId(), null, contract.ref(), "FIRST_CHARGE_MISMATCH", null);
         }
     }
 
@@ -433,8 +470,9 @@ public class SubscriptionLedger implements InitializingBean {
         return sql.sql("""
                 SELECT EXISTS(SELECT 1 FROM subscription_runtime.school s WHERE s.institution_id=:school
                     AND (s.trial_end IS NULL OR s.trial_end<=statement_timestamp())
-                    AND (%s) IS NULL AND NOT EXISTS (%s))
-                """.formatted(COURTESY.formatted("s.institution_id"), PAID.formatted("s.institution_id")))
+                    AND (%s) IS NULL AND NOT EXISTS (%s) AND NOT EXISTS (%s))
+                """.formatted(COURTESY.formatted("s.institution_id"), PAID.formatted("s.institution_id"),
+                        BRIDGE.formatted("s.institution_id")))
                 .param("school", school).param("mode", settings.mode().name()).query(Boolean.class).single();
     }
 
@@ -649,6 +687,7 @@ public class SubscriptionLedger implements InitializingBean {
                 rs.getLong("authority_id"), rs.getString("provider_mode"), rs.getString("provider_id"),
                 rs.getString("provider_status"), rs.getObject("sent_at", OffsetDateTime.class),
                 rs.getObject("cancel_requested_at", OffsetDateTime.class), rs.getObject("closed_at", OffsetDateTime.class),
-                rs.getInt("attempts"), plan(rs));
+                rs.getInt("attempts"), plan(rs), rs.getObject("first_charge_at", OffsetDateTime.class),
+                rs.getObject("provider_payer", Long.class));
     }
 }

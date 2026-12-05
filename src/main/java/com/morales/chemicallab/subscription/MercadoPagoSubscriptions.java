@@ -42,11 +42,20 @@ class MercadoPagoSubscriptions {
                 && StreamSupport.stream(user.path("tags").spliterator(), false).anyMatch(tag -> "test_user".equals(tag.asText())));
     }
 
-    JsonNode create(UUID reference, long institutionId, String name, BigDecimal amount, String currency) {
+    JsonNode create(UUID reference, long institutionId, String name, BigDecimal amount, String currency,
+                    OffsetDateTime firstCharge) {
+        var recurring = new java.util.LinkedHashMap<String, Object>(Map.of(
+                "frequency", 1, "frequency_type", "months", "transaction_amount", amount, "currency_id", currency));
+        // Pago preparado en la prueba: el primer cobro se solicita para el fin de la prueba, nunca antes.
+        if (firstCharge != null) recurring.put("start_date", startDate(firstCharge));
         return send("POST", "/preapproval", Map.of("status", "pending", "reason", reason(name, reference),
                 "external_reference", reference.toString(), "payer_email", settings.buyerEmail(),
-                "back_url", settings.returnUrl(institutionId), "auto_recurring", Map.of(
-                        "frequency", 1, "frequency_type", "months", "transaction_amount", amount, "currency_id", currency)));
+                "back_url", settings.returnUrl(institutionId), "auto_recurring", recurring));
+    }
+
+    static String startDate(OffsetDateTime value) {
+        return value.withOffsetSameInstant(java.time.ZoneOffset.UTC)
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX"));
     }
 
     List<String> find(UUID reference, String name) {

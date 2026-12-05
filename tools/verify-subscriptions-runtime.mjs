@@ -166,7 +166,7 @@ try {
   assert.equal(trial.activeUsers, 2);
   assert.equal((await get(billing(2), teacherB)).activeUsers, 2);
   assert.equal(trial.plan.storageBytes, 2_000_000_000);
-  await post(billing(1) + '/checkout', teacherA, { confirmed: true }, 409);
+  // v3: el pago puede prepararse durante la prueba (se verifica en verify-subscription-billing.mjs).
   assert.equal(providerCalls, 0);
   sql("UPDATE evaluation_runtime.institutions SET active=false WHERE id=1");
   sql("UPDATE evaluation_runtime.institutions SET active=true WHERE id=1");

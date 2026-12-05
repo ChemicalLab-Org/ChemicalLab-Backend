@@ -45,7 +45,7 @@ class SubscriptionWorkflow {
         if (!ledger.claimCreation(contract)) return;
         try {
             var created = provider.create(contract.ref(), contract.institutionId(), contract.plan().name(), contract.plan().monthlyAmount(),
-                    contract.plan().currency());
+                    contract.plan().currency(), contract.firstChargeAt());
             String id = checkedId(created.path("id").asText());
             observeContract(contract, provider.subscription(id), id);
         } catch (Unverified ex) {
@@ -104,8 +104,9 @@ class SubscriptionWorkflow {
             return "cancelled".equals(status);
         }
         if (!"pending".equals(status)) {
+            var observed = ledger.contract(contract.ref());
             for (String invoice : provider.invoices("preapproval_id", id, 0)) {
-                observeInvoice(provider.invoice(invoice), invoice, null, contract, id);
+                observeInvoice(provider.invoice(invoice), invoice, null, observed, id);
             }
         }
         return true;
@@ -157,13 +158,13 @@ class SubscriptionWorkflow {
         var recurring = node.path("auto_recurring");
         String rawStatus = node.path("status").asText();
         String status = "canceled".equals(rawStatus) ? "cancelled" : rawStatus;
+        long payer = node.path("payer_id").asLong();
         require(contract.ref().toString().equals(node.path("external_reference").asText())
                 && node.path("collector_id").asLong() == settings.sellerId()
                 && node.path("application_id").asLong() == settings.applicationId()
                 && !node.path("live_mode").asBoolean(false)
                 && RECURRENCE.contains(status)
-                && (node.path("payer_id").asLong() == settings.buyerId()
-                    || node.path("payer_id").asLong() == 0 && ("pending".equals(status) || "cancelled".equals(status)))
+                && (expectedPayer(contract, payer) || payer == 0 && ("pending".equals(status) || "cancelled".equals(status)))
                 && recurring.path("frequency").asInt() == 1 && "months".equals(recurring.path("frequency_type").asText())
                 && contract.plan().currency().equals(recurring.path("currency_id").asText())
                 && amount(recurring, "transaction_amount", contract.plan().monthlyAmount())
@@ -178,8 +179,38 @@ class SubscriptionWorkflow {
             require(settings.checkoutAllowed(url));
             checkout = url.toString();
         }
-        ledger.observeContract(contract, id, status, version, checkout, time(node, "next_payment_date"));
+        var next = time(node, "next_payment_date");
+        if (!"cancelled".equals(status) && !firstChargeRespected(contract.firstChargeAt(), status, node, next, OffsetDateTime.now())) {
+            // Sin checkout expuesto: la autorización se cancela en la reconciliación y nada se cobra antes de la fecha.
+            ledger.observeContract(contract, id, status, version, null, next, payer > 0 ? payer : null);
+            ledger.rejectFirstCharge(contract);
+            return status;
+        }
+        ledger.observeContract(contract, id, status, version, checkout, next, payer > 0 ? payer : null);
         return status;
+    }
+
+    private boolean expectedPayer(Contract contract, long payer) {
+        if (payer <= 0) return false;
+        if (contract.payer() != null && contract.payer() != payer) return false;
+        return payer == settings.buyerId();
+    }
+
+    /**
+     * Primer cobro diferido (pago preparado en la prueba). Mientras está pendiente, Mercado Pago debe devolver la misma
+     * fecha de inicio solicitada; ya autorizada, el próximo cobro debe ser ese día (o posterior una vez alcanzado).
+     * Se compara el día calendario en Lima porque el proveedor puede normalizar la hora.
+     */
+    static boolean firstChargeRespected(OffsetDateTime first, String status, JsonNode node, OffsetDateTime next,
+                                        OffsetDateTime now) {
+        if (first == null) return true;
+        var earliest = first.atZoneSameInstant(LIMA).toLocalDate();
+        var start = time(node.path("auto_recurring"), "start_date");
+        if (start != null && !start.atZoneSameInstant(LIMA).toLocalDate().equals(earliest)) return false;
+        if ("pending".equals(status)) return start != null;
+        if (next == null) return false;
+        var day = next.atZoneSameInstant(LIMA).toLocalDate();
+        return first.isAfter(now) ? day.equals(earliest) : !day.isBefore(earliest);
     }
 
     private boolean observeInvoice(JsonNode invoice, String invoiceId, String notifiedPayment, Contract known, String knownId) {
@@ -192,6 +223,7 @@ class SubscriptionWorkflow {
             contract = recoverableContract(subscription, subscriptionId);
             if (contract == null) return false;
             observeContract(contract, subscription, subscriptionId);
+            contract = ledger.contract(contract.ref());
         }
         require(contract.ref().toString().equals(invoice.path("external_reference").asText())
                 && contract.plan().currency().equals(invoice.path("currency_id").asText())
@@ -207,7 +239,7 @@ class SubscriptionWorkflow {
             var payment = provider.payment(paymentId);
             require(paymentId.equals(payment.path("id").asText())
                     && payment.path("collector_id").asLong() == settings.sellerId()
-                    && payment.path("payer").path("id").asLong() == settings.buyerId()
+                    && contract.payer() != null && payment.path("payer").path("id").asLong() == contract.payer()
                     && payment.path("live_mode").isBoolean() && !payment.path("live_mode").asBoolean()
                     && contract.plan().currency().equals(payment.path("currency_id").asText())
                     && amount(payment, "transaction_amount", contract.plan().monthlyAmount())
