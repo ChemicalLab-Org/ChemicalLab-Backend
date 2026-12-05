@@ -48,6 +48,11 @@ class SubscriptionFirstChargeTest {
         assertThat(SubscriptionWorkflow.firstChargeRespected(TRIAL_END, "authorized", node, NOW.plusHours(1), NOW)).isFalse();
         assertThat(SubscriptionWorkflow.firstChargeRespected(TRIAL_END, "authorized", node, TRIAL_END.plusDays(3), NOW)).isFalse();
         assertThat(SubscriptionWorkflow.firstChargeRespected(TRIAL_END, "authorized", node, null, NOW)).isFalse();
+        // Con una cuota ya cobrada, el próximo cobro avanza un mes y sigue siendo válido.
+        var charged = remote(MercadoPagoSubscriptions.startDate(TRIAL_END));
+        charged.putObject("summarized").put("charged_quantity", 1);
+        assertThat(SubscriptionWorkflow.firstChargeRespected(TRIAL_END, "authorized", charged, TRIAL_END.plusMonths(1), NOW)).isTrue();
+        assertThat(SubscriptionWorkflow.firstChargeRespected(TRIAL_END, "authorized", charged, NOW.plusHours(1), NOW)).isFalse();
         // Alcanzada la fecha, el próximo cobro avanza un mes y sigue siendo válido.
         assertThat(SubscriptionWorkflow.firstChargeRespected(TRIAL_END, "authorized", node, TRIAL_END.plusMonths(1),
                 TRIAL_END.plusDays(1))).isTrue();

@@ -299,7 +299,9 @@ class SubscriptionWorkflow {
         if ("pending".equals(status)) return start != null;
         if (next == null) return false;
         var day = next.atZoneSameInstant(LIMA).toLocalDate();
-        return first.isAfter(now) ? day.equals(earliest) : !day.isBefore(earliest);
+        // Antes de la fecha, y sin cuotas cobradas, el próximo cobro debe ser exactamente ese día.
+        boolean charged = node.path("summarized").path("charged_quantity").asInt(0) > 0;
+        return first.isAfter(now) && !charged ? day.equals(earliest) : !day.isBefore(earliest);
     }
 
     private boolean observeInvoice(JsonNode invoice, String invoiceId, String notifiedPayment, Contract known, String knownId) {

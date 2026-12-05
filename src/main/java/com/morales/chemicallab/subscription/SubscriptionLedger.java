@@ -117,7 +117,7 @@ public class SubscriptionLedger implements InitializingBean {
         return sql.sql("""
                 SELECT %s, i.name,i.active,%s administrative_status,s.seats,q.used_bytes,s.trial_start,s.trial_end,
                        paid.starts_at,paid.ends_at,c.next_charge,c.provider_status,c.closed_at,
-                       c.cancel_requested_at,c.checkout_url,c.provider_id,c.ref,c.actor_id,c.sent_at,
+                       c.cancel_requested_at,c.checkout_url,c.provider_id,c.ref,c.actor_id,c.sent_at,c.first_charge_at,
                        s.trial_end>statement_timestamp() AS in_trial, (%s) courtesy_until,
                        EXISTS (SELECT 1 FROM subscription_runtime.invoice b JOIN subscription_runtime.contract prior
                            ON prior.ref=b.contract_ref WHERE prior.institution_id=s.institution_id
@@ -172,7 +172,7 @@ public class SubscriptionLedger implements InitializingBean {
                           PaymentMethod paymentMethod, String lastRejection, String authorization,
                           OffsetDateTime paidUntil, OffsetDateTime courtesyUntil, boolean canPrepare, boolean canCancel,
                           boolean canChangeMethod, MethodChange methodChange, String checkoutUrl, int activeUsers,
-                          long usedBytes) {}
+                          long usedBytes, boolean administrativeActive, String administrativeStatus) {}
     public record InvoiceRow(long id, OffsetDateTime date, OffsetDateTime periodStart, OffsetDateTime periodEnd,
                              BigDecimal amount, String currency, String status, OffsetDateTime paidAt, String reference,
                              String rejectionCategory, String brand, String lastFour) {}
@@ -203,10 +203,11 @@ public class SubscriptionLedger implements InitializingBean {
         boolean failed = current != null && current.open() && "FAILED".equals(current.lastStatus());
         String state = switch (o.status()) {
             case "CANCELLATION_PENDING", "CANCELLED_PAID" -> "CANCELLATION_REQUESTED";
-            case "PAYMENT_PREPARED" -> "PAYMENT_PREPARED";
-            case "TRIAL", "AWAITING_ENABLEMENT" -> "TRIAL";
-            default -> failed ? "PAYMENT_FAILED"
-                    : covered || "AUTHORIZED_UNPAID".equals(o.status()) ? "ACTIVE" : "EXPIRED";
+            default -> failed ? "PAYMENT_FAILED" : switch (o.status()) {
+                case "PAYMENT_PREPARED" -> "PAYMENT_PREPARED";
+                case "TRIAL", "AWAITING_ENABLEMENT" -> "TRIAL";
+                default -> covered || "AUTHORIZED_UNPAID".equals(o.status()) ? "ACTIVE" : "EXPIRED";
+            };
         };
         var method = current != null && current.brand() != null ? new PaymentMethod(current.brand(), current.lastFour()) : null;
         var change = openChange(school, actor);
@@ -216,7 +217,7 @@ public class SubscriptionLedger implements InitializingBean {
                 failed ? current.lastRejection() : null, current != null && current.open() ? current.providerStatus() : null,
                 o.paidUntil(), o.courtesyUntil(), o.canContract(), o.canCancel(),
                 change == null && changeAllowed(school, actor), change, o.checkoutUrl(),
-                o.activeUsers(), o.usedBytes());
+                o.activeUsers(), o.usedBytes(), o.administrativeActive(), o.administrativeStatus());
     }
 
     public InvoicePage invoices(long school, long actor, long before) {
