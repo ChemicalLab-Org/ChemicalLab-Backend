@@ -27,8 +27,15 @@ public class InstitutionalEvaluationCatalog {
     public record Page<T>(List<T> items, Long nextAfter) {}
     public record ClassChoice(long institutionId, String institutionName, long classId, String className,
                               boolean student, boolean teacher) {}
+    /** withdrawn: entrega retirada o evaluación archivada; no admite intentos nuevos aunque la ventana siga abierta. */
     public record Delivery(long deliveryId, long evaluationId, long revisionId, String title, Instant startsAt,
-                           Instant dueAt, boolean windowOpen, int remainingAttempts, boolean activeAttempt) {}
+                           Instant dueAt, boolean windowOpen, int remainingAttempts, boolean activeAttempt,
+                           boolean withdrawn) {
+        public Delivery(long deliveryId, long evaluationId, long revisionId, String title, Instant startsAt,
+                        Instant dueAt, boolean windowOpen, int remainingAttempts, boolean activeAttempt) {
+            this(deliveryId, evaluationId, revisionId, title, startsAt, dueAt, windowOpen, remainingAttempts, activeAttempt, false);
+        }
+    }
     public record AttemptRow(long attemptId, long evaluationId, long revisionId, long deliveryId, String title,
                              String status, int attemptNumber, String student, boolean gradeClosed) {}
     public record EnrollmentRow(long enrollmentId, String student) {}
@@ -36,7 +43,14 @@ public class InstitutionalEvaluationCatalog {
                                 BigDecimal highest, BigDecimal lowest, long approved, long failed) {}
     public record RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
                               String title, boolean canEdit, boolean canPublish, boolean canAssign,
-                              boolean canCreateSuccessor, boolean archived, boolean canArchive) {
+                              boolean canCreateSuccessor, boolean archived, boolean canArchive, boolean inClass) {
+        /** Fila sin dato de sección: se considera de la sección consultada (camino LEGACY). */
+        public RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
+                           String title, boolean canEdit, boolean canPublish, boolean canAssign,
+                           boolean canCreateSuccessor, boolean archived, boolean canArchive) {
+            this(revisionId, evaluationId, version, revisionNumber, status, title, canEdit, canPublish, canAssign,
+                canCreateSuccessor, archived, canArchive, true);
+        }
         public RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
                            String title, boolean canEdit, boolean canPublish, boolean canAssign) {
             this(revisionId, evaluationId, version, revisionNumber, status, title, canEdit, canPublish, canAssign, false);

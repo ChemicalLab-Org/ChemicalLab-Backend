@@ -92,6 +92,8 @@ public enum LogEventType {
     EVALUATION_FEEDBACK_UPDATED(LogCategory.EVALUATION),
     // El docente cerró la calificación de un intento (nota final visible para el estudiante).
     EVALUATION_GRADE_CLOSED(LogCategory.EVALUATION),
+    // Incidencia registrada en la trazabilidad de un intento institucional (foco, intento de salida o herramienta).
+    EVALUATION_ATTEMPT_EVENT_RECORDED(LogCategory.EVALUATION),
 
     // Resultados
     RESULT_VIEWED(LogCategory.RESULTS),

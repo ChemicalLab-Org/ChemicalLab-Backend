@@ -75,7 +75,7 @@ public class WhiteboardStompAuthChannelInterceptor implements ChannelInterceptor
                 long board;
                 if (scoped != null) {
                     if (!scoped.topic().equals(destination)) throw new AccessDeniedException("PROTOCOL_REJECTED");
-                    board = scoped.board();
+                    board = scoped.section() ? WhiteboardConnections.SECTION : scoped.board();
                 } else {
                     board = board(TOPIC, destination);
                     connections.observe(id, board);
@@ -83,7 +83,7 @@ public class WhiteboardStompAuthChannelInterceptor implements ChannelInterceptor
                 connections.subscribe(id, accessor.getSubscriptionId(), board);
             } else if (command == StompCommand.SEND) {
                 if (scoped == null) connections.observe(id, board(SEND, destination));
-                else if (!scoped.draw().equals(destination) && !scoped.ready().equals(destination)) {
+                else if (scoped.section() || (!scoped.draw().equals(destination) && !scoped.ready().equals(destination))) {
                     throw new AccessDeniedException("PROTOCOL_REJECTED");
                 }
                 try {

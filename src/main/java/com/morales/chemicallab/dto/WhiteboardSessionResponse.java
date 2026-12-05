@@ -14,7 +14,7 @@ public record WhiteboardSessionResponse(
         String name,
         String description,
         Long teacherId,
-        String teacherName,
+        @With String teacherName,
         String grade,
         String section,
         WhiteboardSessionStatus status,

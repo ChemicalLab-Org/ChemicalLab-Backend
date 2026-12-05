@@ -47,6 +47,8 @@ public class InstitutionalContentService {
           (? and r.author_membership_id=? and r.origin_class_id=?) or coalesce(g.publish,false) publish,
           ? and (r.author_membership_id=? or coalesce(g.assign,false)) assign,
           exists(select 1 from content_runtime.deliveries d where d.revision_id=v.id and d.class_id=?) assigned,
+          r.origin_class_id,
+          array(select distinct w.class_id from content_runtime.deliveries w where w.resource_id=r.id) delivered_classes,
           {ARCHIVED} archived,
           not exists(select 1 from content_runtime.revisions n where n.resource_id=r.id
             and n.revision_number>v.revision_number) latest
@@ -153,7 +155,7 @@ public class InstitutionalContentService {
                 where (not archived and ((status='DRAFT' and (edit or publish)) or (status='PUBLISHED' and (edit or publish or assign))))
                   or (archived and latest and publish)
                 order by revision_id limit ?
-                """, (rs, n) -> row(rs), rights.teacher(), rights.membership(), scope.clazz(),
+                """, (rs, n) -> row(rs, scope.clazz()), rights.teacher(), rights.membership(), scope.clazz(),
                 rights.teacher(), rights.membership(), scope.clazz(), rights.teacher(), rights.membership(),
                 scope.clazz(), rights.membership(), scope.institution(), after, limit + 1);
             return InstitutionalEvaluationCatalog.page(rows, limit, Row::revisionId);
@@ -275,19 +277,21 @@ public class InstitutionalContentService {
         require(rights.teachingRole());
         return one(jdbc.query(access() + " and r.id=? and v.id=?", (rs, n) -> {
                 boolean edit = rs.getBoolean("edit"), publish = rs.getBoolean("publish"), assign = rs.getBoolean("assign");
-                return new Access(row(rs), edit || (PUBLISHED.equals(rs.getString("status")) && (publish || assign)), publish, assign);
+                return new Access(row(rs, scope.clazz()), edit || (PUBLISHED.equals(rs.getString("status")) && (publish || assign)), publish, assign);
             },
             rights.teacher(), rights.membership(), scope.clazz(), rights.teacher(), rights.membership(),
             scope.clazz(), rights.teacher(), rights.membership(), scope.clazz(), rights.membership(),
             scope.institution(), revision.contentId(), revision.revisionId()));
     }
 
-    private static Row row(ResultSet rs) throws SQLException {
+    private static Row row(ResultSet rs, long clazz) throws SQLException {
         boolean archived = rs.getBoolean("archived");
+        boolean inClass = rs.getLong("origin_class_id") == clazz
+            || java.util.Arrays.asList((Long[]) rs.getArray("delivered_classes").getArray()).contains(clazz);
         return new Row(rs.getLong("content_id"), rs.getLong("revision_id"), rs.getInt("revision_number"),
             rs.getLong("version"), rs.getString("status"), rs.getString("title"), rs.getString("category"),
             rs.getBoolean("edit") && !archived, rs.getBoolean("publish") && !archived, rs.getBoolean("assign") && !archived,
-            rs.getBoolean("assigned"), archived, rs.getBoolean("latest") && rs.getBoolean("publish") && !archived);
+            rs.getBoolean("assigned"), archived, rs.getBoolean("latest") && rs.getBoolean("publish") && !archived, inClass);
     }
 
     private String access() {

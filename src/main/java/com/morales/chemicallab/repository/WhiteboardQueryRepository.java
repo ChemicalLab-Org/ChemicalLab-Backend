@@ -20,6 +20,8 @@ public class WhiteboardQueryRepository {
         """;
     private static final String COLUMNS=METADATA+",(select count(*) from whiteboard_participants p where p.session_id=b.id) participants";
     private static final String FROM=" from whiteboard_sessions b join teacher_profiles t on t.id=b.teacher_id ";
+    private static final String LEGACY_NAME="t.names||' '||t.last_names";
+    private volatile Boolean memberNames;
     private static final String SCOPE="""
         where exists(select 1 from board_runtime.boards s
           where s.board_id=b.id and s.institution_id=:institution and s.class_id=:class)
@@ -35,15 +37,44 @@ public class WhiteboardQueryRepository {
         var p=new HashMap<String,Object>();p.put("teacher",teacherId);
         return query(COLUMNS,"where b.teacher_id=:teacher",p,page,size,"b.created_at desc,b.id desc",WhiteboardQueryRepository::teacherRow);
     }
+    /**
+     * El perfil heredado de una cuenta institucional tiene un nombre sintético ("Docente #3"): el nombre real es el de
+     * su membresía en el colegio de la pizarra (administration_runtime.member_names, la misma fuente de /me).
+     */
+    private boolean memberNames() {
+        Boolean state=memberNames;
+        if (state==null) memberNames=state=Boolean.TRUE.equals(jdbc.getJdbcTemplate().queryForObject(
+            "select to_regclass('administration_runtime.member_names') is not null",Boolean.class));
+        return state;
+    }
+    private String memberName(String institution,String account,String fallback) {
+        if (!memberNames()) return fallback;
+        return "coalesce((select n.display_name from evaluation_runtime.memberships m"
+            +" join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id"
+            +" where m.institution_id="+institution+" and m.account_id="+account+"),"+fallback+")";
+    }
+    private String scopedMetadata() {
+        String board="(select s.institution_id from board_runtime.boards s where s.board_id=b.id)";
+        return METADATA.replace(LEGACY_NAME+" teacher_name",memberName(board,"t.user_id",LEGACY_NAME)+" teacher_name");
+    }
+    /** Nombre institucional de una cuenta en el colegio indicado, si lo tiene. */
+    public Optional<String> institutionalName(long institution,long account) {
+        if (!memberNames()) return Optional.empty();
+        return jdbc.query("""
+            select n.display_name from evaluation_runtime.memberships m
+            join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
+            where m.institution_id=:institution and m.account_id=:account
+            """,Map.of("institution",institution,"account",account),(r,n)->r.getString(1)).stream().findFirst();
+    }
     public QueryPage<WhiteboardSessionResponse> scopedTeacher(long institution,long clazz,int page,int size) {
-        String columns=METADATA+",(select count(*) from board_runtime.current_admissions a where a.board_id=b.id) participants";
+        String columns=scopedMetadata()+",(select count(*) from board_runtime.current_admissions a where a.board_id=b.id) participants";
         return query(columns,SCOPE,scope(institution,clazz),page,size,"b.created_at desc,b.id desc",WhiteboardQueryRepository::teacherRow);
     }
     public Optional<WhiteboardSessionResponse> scopedTeacherHeader(long institution, long clazz, long board) {
         var params = scope(institution, clazz);
         params.put("board", board);
         // Keep the shared lock and the same availability test as the entity, even for older rows.
-        var rows = jdbc.query("select " + METADATA + ",octet_length(b.final_snapshot_data)>0 snapshot_available"
+        var rows = jdbc.query("select " + scopedMetadata() + ",octet_length(b.final_snapshot_data)>0 snapshot_available"
             + FROM + SCOPE + " and b.id=:board for share of b", params,
             (row, index) -> teacherRow(row, 0, row.getBoolean("snapshot_available")));
         return rows.stream().findFirst();
@@ -51,23 +82,24 @@ public class WhiteboardQueryRepository {
 
     public List<WhiteboardParticipantResponse> currentParticipants(long board, String grade, String section, boolean enabled) {
         return jdbc.query("""
-            select p.id,p.student_id,s.names,s.last_names,p.interaction_override,p.joined_at,p.last_seen_at
+            select p.id,p.student_id,%s student_name,p.interaction_override,p.joined_at,p.last_seen_at
             from board_runtime.current_admissions a
             join whiteboard_participants p on p.id=a.participant_id
             join student_profiles s on s.id=p.student_id
             where a.board_id=:board
             order by p.id
-            """, Map.of("board", board), (row, index) -> {
+            """.formatted(memberName("(select x.institution_id from board_runtime.boards x where x.board_id=a.board_id)",
+                "a.account_id", "s.names||' '||s.last_names")), Map.of("board", board), (row, index) -> {
                 var override = WhiteboardInteractionOverride.valueOf(row.getString("interaction_override"));
                 return new WhiteboardParticipantResponse(row.getLong("id"), row.getLong("student_id"),
-                    row.getString("names") + " " + row.getString("last_names"), "", grade, section, override,
+                    row.getString("student_name"), "", grade, section, override,
                     WhiteboardInteractionPolicy.effective(enabled, override), date(row, "joined_at"), date(row, "last_seen_at"));
             });
     }
     public QueryPage<WhiteboardStudentSessionResponse> scopedActive(long institution,long clazz,long account,int page,int size) {
         var params=scope(institution,clazz);
         params.put("account",account);
-        String columns=METADATA+"""
+        String columns=scopedMetadata()+"""
             ,(select p.interaction_override from board_runtime.current_admissions a
               join whiteboard_participants p on p.id=a.participant_id where a.board_id=b.id and a.account_id=:account) override
             """;
@@ -77,7 +109,7 @@ public class WhiteboardQueryRepository {
     public QueryPage<WhiteboardHistoryItemResponse> scopedHistory(long institution,long clazz,long account,int page,int size) {
         var params=scope(institution,clazz);
         params.put("account",account);
-        return query(METADATA,SCOPE+"""
+        return query(scopedMetadata(),SCOPE+"""
             and b.status='CLOSED' and exists(select 1 from board_runtime.current_admissions a
                 where a.board_id=b.id and a.account_id=:account)
             """,params,page,size,"b.closed_at desc nulls last,b.id desc",WhiteboardQueryRepository::historyRow);

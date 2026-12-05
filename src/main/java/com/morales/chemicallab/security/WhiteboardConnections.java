@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @RequiredArgsConstructor
 public class WhiteboardConnections {
     public static final long VALIDATION_DEADLINE_MS = 5000;
+    /** Suscripción al canal de avisos de la sección (0 es la cola de errores propia y >0 una pizarra). */
+    public static final long SECTION = -1;
     private final AccountSessionService sessions;
     private final WhiteboardRealtimeAccess access;
     private final TransportLimits limits;
@@ -120,7 +122,7 @@ public class WhiteboardConnections {
     public void ready(String id) {
         var connection = require(id);
         var target = connection.target;
-        if (target == null || !connection.subscriptions.containsValue(target.board())
+        if (target == null || target.section() || !connection.subscriptions.containsValue(target.board())
             || !connection.subscriptions.containsValue(0L) || !connection.ready.compareAndSet(false, true)) {
             throw new AccessDeniedException("PROTOCOL_REJECTED");
         }
@@ -178,6 +180,9 @@ public class WhiteboardConnections {
             } else if (target.board() != board || !target.topic().equals(destination)) {
                 throw new AccessDeniedException("PROTOCOL_REJECTED");
             }
+        } else if (board == SECTION) {
+            if (target == null || !target.section() || !target.topic().equals(destination))
+                throw new AccessDeniedException("PROTOCOL_REJECTED");
         } else if (destination == null || !destination.startsWith("/queue/whiteboard-errors-user")) {
             throw new AccessDeniedException("PROTOCOL_REJECTED");
         }
@@ -191,7 +196,8 @@ public class WhiteboardConnections {
     }
 
     private static boolean includesParticipantEvent(Connection connection, long account) {
-        return connection.target != null && (connection.target.scope().teacher() || principal(connection).userId() == account);
+        return connection.target != null && !connection.target.section()
+            && (connection.target.scope().teacher() || principal(connection).userId() == account);
     }
 
     private void checkAgreements(SessionPrincipal principal, WhiteboardScope.Target target) {

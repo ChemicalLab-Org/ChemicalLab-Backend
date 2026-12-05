@@ -91,6 +91,7 @@ public class InstitutionalWhiteboardService {
             jdbc.update("insert into board_runtime.boards(board_id,institution_id,class_id,author_id,membership_id) values(?,?,?,?,?)",
                 board.getId(), scope.institution(), scope.clazz(), actor.userId(), membership);
             seal(actor, scope, id, board, Action.CREATE);
+            section(scope, board);
             return summary(board);
         });
     }
@@ -112,7 +113,7 @@ public class InstitutionalWhiteboardService {
             var board = board(target, false);
             var participant = participant(board, actor.userId());
             require(board.getStatus() != CLOSED || participant != null);
-            return projection.toStudentResponse(board, participant);
+            return named(target.scope(), projection.toStudentResponse(board, participant), board);
         });
     }
 
@@ -151,7 +152,7 @@ public class InstitutionalWhiteboardService {
             var participant = participant(board, actor.userId());
             if (replay(actor, scope, id, target.board(), Action.JOIN, hash) != null) {
                 require(participant != null);
-                return projection.toStudentResponse(board, participant);
+                return named(target.scope(), projection.toStudentResponse(board, participant), board);
             }
             // An ended episode retains its own participant row. A new episode cannot inherit it.
             if (participant == null) {
@@ -180,7 +181,7 @@ public class InstitutionalWhiteboardService {
                 seal(actor, scope, id, board, Action.JOIN);
                 broadcast.send(target.topic(), projection.controlEvent(board, PARTICIPANT_JOINED, null), 0L);
             }
-            return projection.toStudentResponse(board, participant);
+            return named(target.scope(), projection.toStudentResponse(board, participant), board);
         });
     }
 
@@ -215,6 +216,7 @@ public class InstitutionalWhiteboardService {
             };
             seal(actor, scope, id, board, action);
             control(target, board, type, null);
+            section(scope, board);
             return summary(board);
         });
     }
@@ -264,6 +266,7 @@ public class InstitutionalWhiteboardService {
             board.setClosedBy(actor.username());
             seal(actor, scope, id, board, Action.CLOSE);
             control(target, board, SESSION_CLOSED, null);
+            section(scope, board);
             return summary(board);
         });
     }
@@ -278,14 +281,16 @@ public class InstitutionalWhiteboardService {
             if (scope.teacher()) {
                 var teacher = teachers.findByUser_Id(actor.userId()).orElseThrow(EvaluationRuntime::denied);
                 user = teacher.getUser();
-                displayName = teacher.getNames() + " " + teacher.getLastNames();
+                displayName = queries.institutionalName(scope.institution(), actor.userId())
+                    .orElse(teacher.getNames() + " " + teacher.getLastNames());
             } else {
                 var participant = participant(board, actor.userId());
                 require(participant != null && WhiteboardInteractionPolicy.effective(
                     board.getInteractionEnabled(), participant.getInteractionOverride()));
                 var student = participant.getStudent();
                 user = student.getUser();
-                displayName = student.getNames() + " " + student.getLastNames();
+                displayName = queries.institutionalName(scope.institution(), actor.userId())
+                    .orElse(student.getNames() + " " + student.getLastNames());
             }
             String hash = hash(scope, List.of(target.board(), request));
             if (replay(actor, scope, id, target.board(), Action.DRAW, hash) != null) return null;
@@ -325,7 +330,9 @@ public class InstitutionalWhiteboardService {
 
     private WhiteboardParticipantResponse participantResponse(WhiteboardSession board, WhiteboardParticipant p) {
         var student = p.getStudent();
-        return new WhiteboardParticipantResponse(p.getId(), student.getId(), student.getNames() + " " + student.getLastNames(),
+        String name = institution(board).flatMap(school -> queries.institutionalName(school, student.getUser().getId()))
+            .orElse(student.getNames() + " " + student.getLastNames());
+        return new WhiteboardParticipantResponse(p.getId(), student.getId(), name,
             "", board.getGrade(), board.getSection(), p.getInteractionOverride(), WhiteboardInteractionPolicy.effective(
             board.getInteractionEnabled(), p.getInteractionOverride()), p.getJoinedAt(), p.getLastSeenAt());
     }
@@ -333,7 +340,31 @@ public class InstitutionalWhiteboardService {
     private WhiteboardSessionResponse summary(WhiteboardSession board) {
         int count = jdbc.queryForObject("select count(*) from board_runtime.current_admissions where board_id=?",
             Integer.class, board.getId());
-        return projection.toTeacherResponse(board, count);
+        var response = projection.toTeacherResponse(board, count);
+        return institution(board).flatMap(school -> queries.institutionalName(school, board.getTeacher().getUser().getId()))
+            .map(response::withTeacherName).orElse(response);
+    }
+
+    /** Las respuestas armadas desde la entidad llevan el nombre institucional del docente, no el del perfil heredado. */
+    private WhiteboardStudentSessionResponse named(WhiteboardScope scope, WhiteboardStudentSessionResponse response,
+                                                   WhiteboardSession board) {
+        return queries.institutionalName(scope.institution(), board.getTeacher().getUser().getId())
+            .map(response::withTeacherName).orElse(response);
+    }
+
+    private java.util.Optional<Long> institution(WhiteboardSession board) {
+        return jdbc.queryForList("select institution_id from board_runtime.boards where board_id=?", Long.class, board.getId())
+            .stream().findFirst();
+    }
+
+    /**
+     * Aviso al canal de la sección (docentes y alumnos matriculados) para que su lista se actualice sin recargar.
+     * Solo lleva la pizarra y su estado; se envía después de confirmar la transacción.
+     */
+    private void section(WhiteboardScope scope, WhiteboardSession board) {
+        broadcast.send(WhiteboardScope.sectionTopic(scope.institution(), scope.clazz()), java.util.Map.of(
+            "type", "SECTION_WHITEBOARDS_CHANGED", "boardId", board.getId(), "status", board.getStatus().name(),
+            "interactionEnabled", Boolean.TRUE.equals(board.getInteractionEnabled())));
     }
 
     private void control(Target target, WhiteboardSession board, WhiteboardControlEventType type, Long student) {
