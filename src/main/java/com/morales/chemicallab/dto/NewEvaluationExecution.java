@@ -27,9 +27,10 @@ public final class NewEvaluationExecution {
     public record Review(Scope scope,long attemptId,long recipientAccountId,String status,Integer score,Integer maxScore,
                          BigDecimal finalScore,String overallFeedback,boolean gradeClosed,Long gradeClosedByAccountId,
                          Instant gradeClosedAt,Instant submittedAt,Instant gradedAt,List<TeacherAnswer> openAnswers,List<Adjustment> adjustments) {}
+    /** selectedOptionText y points permiten al estudiante revisar su respuesta sin volver a leer la entrega cerrada. */
     public record CorrectedAnswer(long revisionId,long questionId,String questionText,String questionType,Long selectedOptionId,
                                   String answerText,Boolean correct,Integer pointsAwarded,String teacherFeedback,
-                                  String correctOptionText,String explanation) {}
+                                  String correctOptionText,String explanation,String selectedOptionText,int points) {}
     public record Correction(Scope scope,long attemptId,Integer score,Integer maxScore,BigDecimal finalScore,
                              String overallFeedback,List<CorrectedAnswer> answers) {}
 }

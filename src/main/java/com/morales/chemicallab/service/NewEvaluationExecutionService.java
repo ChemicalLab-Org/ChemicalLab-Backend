@@ -140,7 +140,8 @@ public class NewEvaluationExecutionService {
                     JsonNode value=answers.path(Long.toString(x.id()));boolean reviewed=value.path("reviewed").asBoolean();
                     return new CorrectedAnswer(revision,x.id(),x.text(),x.type(),nullableLong(value,"option"),nullableText(value,"text"),x.open()?null:value.path("correct").asBoolean(),
                         x.open()&&!reviewed?null:nullableInt(value,"points"),reviewed?nullableText(value,"feedback"):null,
-                        x.open()?null:x.options().stream().filter(PublishedEvaluationContent.Option::correct).map(PublishedEvaluationContent.Option::text).findFirst().orElse(null),x.explanation());
+                        x.open()?null:x.options().stream().filter(PublishedEvaluationContent.Option::correct).map(PublishedEvaluationContent.Option::text).findFirst().orElse(null),x.explanation(),
+                        x.open()?null:x.options().stream().filter(o->Long.valueOf(o.id()).equals(nullableLong(value,"option"))).map(PublishedEvaluationContent.Option::text).findFirst().orElse(null),x.points());
                 }).toList();
                 return new Correction(scope(q),id,(Integer)a.get("score"),(Integer)a.get("max_score"),(BigDecimal)a.get("final_score"),(String)a.get("overall_feedback"),corrected);
             }
