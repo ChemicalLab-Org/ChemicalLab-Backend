@@ -40,4 +40,37 @@ CREATE TRIGGER subscription_first_charge_guard BEFORE INSERT OR UPDATE ON subscr
 ALTER TABLE subscription_runtime.contract DROP CONSTRAINT contract_provider_mode_check,
   ADD CONSTRAINT contract_provider_mode_check
     CHECK (provider_mode IN ('LOCAL_TEST','MERCADO_PAGO_TEST','MERCADO_PAGO_LIVE'));
+
+-- 3. Datos para facturación por factura. Solo datos enmascarados que devuelve Mercado Pago (marca y últimos 4);
+-- ningún otro dato de tarjeta llega a ChemicalLab. seq ordena y pagina el historial.
+ALTER TABLE subscription_runtime.invoice
+  ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY,
+  ADD COLUMN amount numeric(12,2) CHECK (amount > 0),
+  ADD COLUMN currency char(3) CHECK (currency ~ '^[A-Z]{3}$'),
+  ADD COLUMN method_brand text CHECK (method_brand ~ '^[a-z0-9_]{1,30}$'),
+  ADD COLUMN card_last_four char(4) CHECK (card_last_four ~ '^[0-9]{4}$'),
+  ADD COLUMN rejection_category text
+    CHECK (rejection_category IN ('INSUFFICIENT_FUNDS','CARD_DATA','ISSUER_DECLINED','SECURITY','OTHER'));
+CREATE UNIQUE INDEX subscription_invoice_seq ON subscription_runtime.invoice(seq);
+CREATE INDEX subscription_invoice_history ON subscription_runtime.invoice(contract_ref,seq DESC);
+
+-- Lo registrado no se reescribe: identidad, ciclo e importe son inmutables; el medio de un cobro aprobado también.
+CREATE FUNCTION subscription_runtime.invoice_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'Subscription invoices are permanent'; END IF;
+  IF NEW.id <> OLD.id OR NEW.contract_ref <> OLD.contract_ref OR NEW.seq <> OLD.seq
+      OR NEW.starts_at <> OLD.starts_at OR NEW.ends_at <> OLD.ends_at
+      OR (OLD.amount IS NOT NULL AND NEW.amount IS DISTINCT FROM OLD.amount)
+      OR (OLD.currency IS NOT NULL AND NEW.currency IS DISTINCT FROM OLD.currency)
+      OR (OLD.status IN ('APPROVED','REVERSED') AND (
+          (OLD.method_brand IS NOT NULL AND NEW.method_brand IS DISTINCT FROM OLD.method_brand)
+          OR (OLD.card_last_four IS NOT NULL AND NEW.card_last_four IS DISTINCT FROM OLD.card_last_four))) THEN
+    RAISE EXCEPTION 'Recorded subscription billing data is immutable';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER subscription_invoice_guard BEFORE UPDATE OR DELETE ON subscription_runtime.invoice
+  FOR EACH ROW EXECUTE FUNCTION subscription_runtime.invoice_guard();
+CREATE TRIGGER subscription_invoice_no_truncate BEFORE TRUNCATE ON subscription_runtime.invoice
+  FOR EACH STATEMENT EXECUTE FUNCTION subscription_runtime.immutable();
 COMMIT;

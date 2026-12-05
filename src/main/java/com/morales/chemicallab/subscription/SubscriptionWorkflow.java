@@ -254,6 +254,7 @@ class SubscriptionWorkflow {
         String paymentId = invoice.path("payment").path("id").asText("");
         String status = "PENDING";
         OffsetDateTime approved = null;
+        String brand = null, lastFour = null, rejection = null;
         if (notifiedPayment != null) require(notifiedPayment.equals(paymentId));
         if (!paymentId.isBlank()) {
             var payment = provider.payment(paymentId);
@@ -273,11 +274,30 @@ class SubscriptionWorkflow {
                 approved = time(payment, "date_approved");
                 require(approved != null);
             }
+            // Solo datos enmascarados: marca del medio y últimos 4 dígitos, si Mercado Pago los devuelve.
+            String method = payment.path("payment_method_id").asText("").toLowerCase(java.util.Locale.ROOT);
+            brand = method.matches("[a-z0-9_]{1,30}") ? method : null;
+            String digits = payment.path("card").path("last_four_digits").asText("");
+            lastFour = digits.matches("[0-9]{4}") ? digits : null;
+            if ("FAILED".equals(status)) rejection = rejectionCategory(payment.path("status_detail").asText(""));
         }
         // Debit date identifies the billing cycle. Late approval cannot invent an extra cycle.
         var end = due.atZoneSameInstant(LIMA).plusMonths(1).toOffsetDateTime();
-        ledger.observeInvoice(contract, invoiceId, paymentId.isBlank() ? null : paymentId, status, version, due, end, approved);
+        ledger.observeInvoice(contract, invoiceId, paymentId.isBlank() ? null : paymentId, status, version, due, end, approved,
+                new SubscriptionLedger.Charge(contract.plan().monthlyAmount(), contract.plan().currency(), brand, lastFour, rejection));
         return true;
+    }
+
+    /** Categoría simple del rechazo (sin texto técnico del emisor) a partir de status_detail de Mercado Pago. */
+    static String rejectionCategory(String detail) {
+        if ("cc_rejected_insufficient_amount".equals(detail)) return "INSUFFICIENT_FUNDS";
+        if (detail.startsWith("cc_rejected_bad_filled")) return "CARD_DATA";
+        if (Set.of("cc_rejected_call_for_authorize", "cc_rejected_card_disabled", "cc_rejected_max_attempts",
+                "cc_rejected_duplicated_payment", "cc_rejected_invalid_installments", "cc_rejected_card_error").contains(detail)) {
+            return "ISSUER_DECLINED";
+        }
+        if (Set.of("cc_rejected_blacklist", "cc_rejected_high_risk", "cc_rejected_fraud").contains(detail)) return "SECURITY";
+        return "OTHER";
     }
 
     private static String paymentStatus(JsonNode payment) {

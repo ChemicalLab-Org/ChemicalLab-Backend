@@ -387,17 +387,27 @@ public class SubscriptionLedger implements InitializingBean {
         }
     }
 
+    /** Datos de facturación verificados de un cobro: solo marca y últimos 4 enmascarados. */
+    record Charge(BigDecimal amount, String currency, String brand, String lastFour, String rejection) {}
+
     @Transactional
     void observeInvoice(Contract contract, String invoice, String payment, String status, OffsetDateTime version,
-                        OffsetDateTime from, OffsetDateTime until, OffsetDateTime approved) {
+                        OffsetDateTime from, OffsetDateTime until, OffsetDateTime approved, Charge charge) {
         lock(contract.institutionId());
         var previous = sql.sql("SELECT status FROM subscription_runtime.invoice WHERE id=:id")
                 .param("id", invoice).query(String.class).optional();
         int changed = sql.sql("""
-                INSERT INTO subscription_runtime.invoice(id,contract_ref,payment_id,status,observed_version,starts_at,ends_at,approved_at)
-                VALUES (:id,:ref,:payment,:status,:version,:start,:end,:approved)
+                INSERT INTO subscription_runtime.invoice(id,contract_ref,payment_id,status,observed_version,starts_at,ends_at,approved_at,
+                    amount,currency,method_brand,card_last_four,rejection_category)
+                VALUES (:id,:ref,:payment,:status,:version,:start,:end,:approved,:amount,:currency,:brand,:lastFour,:rejection)
                 ON CONFLICT(id) DO UPDATE SET payment_id=EXCLUDED.payment_id,status=EXCLUDED.status,
-                    observed_version=EXCLUDED.observed_version,approved_at=EXCLUDED.approved_at
+                    observed_version=EXCLUDED.observed_version,approved_at=EXCLUDED.approved_at,
+                    amount=coalesce(invoice.amount,EXCLUDED.amount),currency=coalesce(invoice.currency,EXCLUDED.currency),
+                    method_brand=CASE WHEN EXCLUDED.payment_id IS DISTINCT FROM invoice.payment_id THEN EXCLUDED.method_brand
+                        ELSE coalesce(invoice.method_brand,EXCLUDED.method_brand) END,
+                    card_last_four=CASE WHEN EXCLUDED.payment_id IS DISTINCT FROM invoice.payment_id THEN EXCLUDED.card_last_four
+                        ELSE coalesce(invoice.card_last_four,EXCLUDED.card_last_four) END,
+                    rejection_category=EXCLUDED.rejection_category
                 WHERE invoice.contract_ref=EXCLUDED.contract_ref
                   AND (invoice.observed_version<EXCLUDED.observed_version OR
                     (invoice.observed_version=EXCLUDED.observed_version AND EXCLUDED.status='REVERSED' AND invoice.status<>'REVERSED'))
@@ -406,7 +416,24 @@ public class SubscriptionLedger implements InitializingBean {
                     AND invoice.payment_id=EXCLUDED.payment_id))
                 """).param("id", invoice).param("ref", contract.ref()).param("payment", payment)
                 .param("status", status).param("version", version).param("start", from).param("end", until)
-                .param("approved", approved, java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
+                .param("approved", approved, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("amount", charge.amount()).param("currency", charge.currency())
+                .param("brand", charge.brand(), java.sql.Types.VARCHAR).param("lastFour", charge.lastFour(), java.sql.Types.CHAR)
+                .param("rejection", charge.rejection(), java.sql.Types.VARCHAR).update();
+        // Facturas anteriores a v3 (u observaciones repetidas): se completan solo los datos que falten, sin tocar el estado.
+        sql.sql("""
+                UPDATE subscription_runtime.invoice SET amount=coalesce(amount,:amount),currency=coalesce(currency,:currency),
+                    method_brand=coalesce(method_brand,CAST(:brand AS text)),
+                    card_last_four=coalesce(card_last_four,CAST(:lastFour AS char(4))),
+                    rejection_category=coalesce(rejection_category,CASE WHEN status='FAILED' THEN CAST(:rejection AS text) END)
+                WHERE id=:id AND contract_ref=:ref AND payment_id IS NOT DISTINCT FROM CAST(:payment AS text) AND status=:status
+                  AND (amount IS NULL OR currency IS NULL OR method_brand IS NULL AND CAST(:brand AS text) IS NOT NULL
+                    OR card_last_four IS NULL AND CAST(:lastFour AS char(4)) IS NOT NULL
+                    OR status='FAILED' AND rejection_category IS NULL AND CAST(:rejection AS text) IS NOT NULL)
+                """).param("id", invoice).param("ref", contract.ref()).param("payment", payment, java.sql.Types.VARCHAR)
+                .param("status", status).param("amount", charge.amount()).param("currency", charge.currency())
+                .param("brand", charge.brand(), java.sql.Types.VARCHAR).param("lastFour", charge.lastFour(), java.sql.Types.CHAR)
+                .param("rejection", charge.rejection(), java.sql.Types.VARCHAR).update();
         if (changed != 0 && !previous.orElse("").equals(status)) {
             audit(contract.institutionId(), null, contract.ref(), "PAYMENT_STATE", status);
         }
