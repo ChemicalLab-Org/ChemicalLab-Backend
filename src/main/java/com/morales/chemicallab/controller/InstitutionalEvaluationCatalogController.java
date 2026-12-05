@@ -65,6 +65,20 @@ public class InstitutionalEvaluationCatalogController {
         return noStore(catalog.revisions(actor, institutionId, classId, after, limit));
     }
 
+    @GetMapping(CLASS + "/deliveries")
+    public ResponseEntity<Page<ClassDelivery>> classDeliveries(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institutionId, @PathVariable long classId, @RequestParam(defaultValue = "0") long after,
+            @RequestParam(defaultValue = "20") int limit) {
+        return noStore(catalog.classDeliveries(actor, institutionId, classId, after, limit));
+    }
+
+    @GetMapping(CLASS + "/results-overview")
+    public ResponseEntity<Page<ResultOverview>> resultsOverview(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institutionId, @PathVariable long classId, @RequestParam(defaultValue = "0") long after,
+            @RequestParam(defaultValue = "20") int limit) {
+        return noStore(catalog.resultsOverview(actor, institutionId, classId, after, limit));
+    }
+
     private static <T> ResponseEntity<T> noStore(T payload) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(payload);
     }

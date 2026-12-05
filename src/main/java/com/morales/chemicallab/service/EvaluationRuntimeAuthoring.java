@@ -76,6 +76,7 @@ public class EvaluationRuntimeAuthoring {
                     replay.revisionId())).authorMembership()==rights.membership());
                 return replay;
             }
+            if (!create && runtime.archived(scope.evaluationId())) throw conflict();
             runtime.begin(actor,scope.institutionId(),scope.classId(),scope.evaluationId(),command.key(),kind,request);
 
             long evaluation;
@@ -120,7 +121,7 @@ public class EvaluationRuntimeAuthoring {
             Instant start = Instant.parse(input.path("startsAt").asText());
             Instant due = Instant.parse(input.path("dueAt").asText());
             if (revision.version()!=input.path("version").longValue() || !runtime.now().isBefore(due)
-                || rootClosed(scope.evaluationId(), null)) throw conflict();
+                || rootClosed(scope.evaluationId(), null) || runtime.archived(scope.evaluationId())) throw conflict();
             String ids = StreamSupport.stream(input.path("enrollmentIds").spliterator(),false)
                 .map(JsonNode::asText).collect(Collectors.joining(",","{","}"));
             int expected = input.path("enrollmentIds").size();
