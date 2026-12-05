@@ -59,6 +59,7 @@ public class EvaluationRuntime {
     private final AccountSessionService sessions;
     private final TransactionTemplate transaction;
     private volatile Boolean installed;
+    private volatile Boolean closures;
 
     public EvaluationRuntime(JdbcTemplate jdbc, ObjectMapper json, AccountSessionService sessions,
                              PlatformTransactionManager manager) {
@@ -80,6 +81,33 @@ public class EvaluationRuntime {
         // Install the contract with writers stopped, before restarting the application.
         installed=state;
         return state;
+    }
+
+    /** closures-v1.sql: archived resources and withdrawn deliveries. Absent before installation. */
+    public boolean closures() {
+        Boolean state = closures;
+        if (state != null) return state;
+        state = installed() && Boolean.TRUE.equals(jdbc.queryForObject(
+            "select to_regclass('evaluation_runtime.closures') is not null and to_regclass('content_runtime.closures') is not null",
+            Boolean.class));
+        closures = state;
+        return state;
+    }
+
+    /** SQL predicate for a resource or delivery whose availability was closed by the teacher. */
+    String closed(String resource, String delivery) {
+        if (!closures()) return "false";
+        return "exists(select 1 from evaluation_runtime.closures z where (z.kind='ARCHIVE' and z.resource_id=" + resource
+            + ")" + (delivery == null ? "" : " or (z.kind='WITHDRAW' and z.delivery_id=" + delivery + ")") + ")";
+    }
+
+    /**
+     * An archived evaluation accepts no further authoring or assignment. Callers hold the resource lock taken by
+     * {@link #unit}, which the archive command also takes, so the answer cannot change before they commit.
+     */
+    boolean archived(long resource) {
+        return closures() && Boolean.TRUE.equals(jdbc.queryForObject(
+            "select exists(select 1 from evaluation_runtime.closures where kind='ARCHIVE' and resource_id=?)", Boolean.class, resource));
     }
 
     <T> T unit(SessionPrincipal actor, Long institution, Long resource, boolean writing, UUID operation, Supplier<T> work) {

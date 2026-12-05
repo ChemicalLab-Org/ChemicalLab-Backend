@@ -49,6 +49,18 @@ public class EvaluationRuntimeAuthoring {
         this.entities = entities;
     }
 
+    /** Contenido de una revisión en borrador o publicada, solo lectura, para quien puede editar la evaluación. */
+    Draft content(SessionPrincipal actor, Scope scope) {
+        return runtime.unit(actor, scope.institutionId(), scope.evaluationId(), false, null, () -> {
+            var revision = revision(scope);
+            require(revision.status().equals("DRAFT") || revision.status().equals("PUBLISHED"));
+            authorize(actor, scope, revision, "EDIT_DRAFT");
+            ObjectNode payload = EvaluationAuthoringContent.draftView((ObjectNode) parse(revision.payload()));
+            return new Draft(scope.evaluationId(), revision.id(), revision.parent(), revision.number(), revision.version(),
+                json.convertValue(payload, new TypeReference<>() {}));
+        });
+    }
+
     Draft read(SessionPrincipal actor, Scope scope) {
         return runtime.unit(actor, scope.institutionId(), scope.evaluationId(), false, null, () -> {
             var revision = revision(scope);
@@ -76,6 +88,7 @@ public class EvaluationRuntimeAuthoring {
                     replay.revisionId())).authorMembership()==rights.membership());
                 return replay;
             }
+            if (!create && runtime.archived(scope.evaluationId())) throw conflict();
             runtime.begin(actor,scope.institutionId(),scope.classId(),scope.evaluationId(),command.key(),kind,request);
 
             long evaluation;
@@ -120,7 +133,7 @@ public class EvaluationRuntimeAuthoring {
             Instant start = Instant.parse(input.path("startsAt").asText());
             Instant due = Instant.parse(input.path("dueAt").asText());
             if (revision.version()!=input.path("version").longValue() || !runtime.now().isBefore(due)
-                || rootClosed(scope.evaluationId(), null)) throw conflict();
+                || rootClosed(scope.evaluationId(), null) || runtime.archived(scope.evaluationId())) throw conflict();
             String ids = StreamSupport.stream(input.path("enrollmentIds").spliterator(),false)
                 .map(JsonNode::asText).collect(Collectors.joining(",","{","}"));
             int expected = input.path("enrollmentIds").size();

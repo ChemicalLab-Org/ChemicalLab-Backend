@@ -45,6 +45,12 @@ public class InstitutionalEvaluationCatalogController {
         return noStore(catalog.attempts(actor, institutionId, classId, null, true, after, limit));
     }
 
+    @GetMapping(CLASS + "/evaluations/{evaluationId}/review-summary")
+    public ResponseEntity<ReviewSummary> reviewSummary(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institutionId, @PathVariable long classId, @PathVariable long evaluationId) {
+        return noStore(catalog.reviewSummary(actor, institutionId, classId, evaluationId));
+    }
+
     @GetMapping(CLASS + "/enrollments")
     public ResponseEntity<Page<EnrollmentRow>> enrollments(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long institutionId, @PathVariable long classId, @RequestParam(defaultValue = "0") long after,
@@ -57,6 +63,20 @@ public class InstitutionalEvaluationCatalogController {
             @PathVariable long institutionId, @PathVariable long classId, @RequestParam(defaultValue = "0") long after,
             @RequestParam(defaultValue = "20") int limit) {
         return noStore(catalog.revisions(actor, institutionId, classId, after, limit));
+    }
+
+    @GetMapping(CLASS + "/deliveries")
+    public ResponseEntity<Page<ClassDelivery>> classDeliveries(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institutionId, @PathVariable long classId, @RequestParam(defaultValue = "0") long after,
+            @RequestParam(defaultValue = "20") int limit) {
+        return noStore(catalog.classDeliveries(actor, institutionId, classId, after, limit));
+    }
+
+    @GetMapping(CLASS + "/results-overview")
+    public ResponseEntity<Page<ResultOverview>> resultsOverview(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institutionId, @PathVariable long classId, @RequestParam(defaultValue = "0") long after,
+            @RequestParam(defaultValue = "20") int limit) {
+        return noStore(catalog.resultsOverview(actor, institutionId, classId, after, limit));
     }
 
     private static <T> ResponseEntity<T> noStore(T payload) {

@@ -25,7 +25,8 @@ class LoginHardeningTest {
             return new AuthenticationLimits.LoginBudget(identifier, identifier.startsWith("absent") ? null : 1L, true);
         });
         var service = new AuthService(users, mock(TeacherProfileRepository.class), mock(StudentProfileRepository.class),
-                encoder, mock(AccountSessionService.class), mock(AuditLogService.class));
+                encoder, mock(AccountSessionService.class), mock(AuditLogService.class),
+                mock(org.springframework.jdbc.core.JdbcTemplate.class));
         var mvc = MockMvcBuilders.standaloneSetup(new com.morales.chemicallab.controller.AuthController(
                 service, mock(com.morales.chemicallab.security.audit.AuditRejections.class), limits, mock(WhiteboardRuntimeContract.class)))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
@@ -54,7 +55,8 @@ class LoginHardeningTest {
         var encoder = mock(CompatiblePasswordEncoder.class);
         var sessions = mock(AccountSessionService.class);
         var service = new AuthService(users, mock(TeacherProfileRepository.class), mock(StudentProfileRepository.class),
-                encoder, sessions, mock(AuditLogService.class));
+                encoder, sessions, mock(AuditLogService.class),
+                mock(org.springframework.jdbc.core.JdbcTemplate.class));
         var user = UserAccount.builder().id(1L).username("active").password("real-hash").active(true).build();
         when(users.findByUsername("active")).thenReturn(Optional.of(user));
         when(encoder.matches("correct-secret", null)).thenReturn(true); // cannot bypass the decision

@@ -46,7 +46,10 @@ public class InstitutionalContentService {
           (? and r.author_membership_id=? and r.origin_class_id=?) or coalesce(g.edit,false) edit,
           (? and r.author_membership_id=? and r.origin_class_id=?) or coalesce(g.publish,false) publish,
           ? and (r.author_membership_id=? or coalesce(g.assign,false)) assign,
-          exists(select 1 from content_runtime.deliveries d where d.revision_id=v.id and d.class_id=?) assigned
+          exists(select 1 from content_runtime.deliveries d where d.revision_id=v.id and d.class_id=?) assigned,
+          {ARCHIVED} archived,
+          not exists(select 1 from content_runtime.revisions n where n.resource_id=r.id
+            and n.revision_number>v.revision_number) latest
         from content_runtime.revisions v join content_runtime.resources r on r.id=v.resource_id
         left join lateral (
           select bool_or(x.faculty='EDIT_DRAFT') edit, bool_or(x.faculty='PUBLISH') publish,
@@ -77,7 +80,9 @@ public class InstitutionalContentService {
         SUCCESSOR("EDIT_DRAFT", LogEventType.CONCEPT_UPDATED),
         ASSIGN("ASSIGN", LogEventType.CONCEPT_ASSIGNED),
         FILE("EDIT_DRAFT", LogEventType.CONCEPT_MATERIAL_ADDED),
-        REMOVE_FILE("EDIT_DRAFT", LogEventType.CONCEPT_MATERIAL_REMOVED);
+        REMOVE_FILE("EDIT_DRAFT", LogEventType.CONCEPT_MATERIAL_REMOVED),
+        ARCHIVE("PUBLISH", LogEventType.CONCEPT_ARCHIVED),
+        WITHDRAW("ASSIGN", LogEventType.CONCEPT_UPDATED);
 
         final String faculty;
         final LogEventType event;
@@ -91,6 +96,9 @@ public class InstitutionalContentService {
     }
 
     private record Existing(long actor, long institution, long clazz, String action, String hash, String result) {}
+    /** Raw permissions behind a visible row; the row hides edit, publish and assign once archived. */
+    private record Access(Row row, boolean readable, boolean manage, boolean assigner) {}
+    private record ClosureRequest(String kind, long actor, long institution, long clazz, long content, Long delivery) {}
     private record Fingerprint(Revision revision, Long version, Text text, String fileDigest, String name,
                                String mime, String title) {}
 
@@ -140,9 +148,10 @@ public class InstitutionalContentService {
         return unit(actor, scope, null, false, null, () -> {
             Rights rights = runtime.rights(actor, scope.institution(), scope.clazz());
             require(rights.teachingRole());
-            var rows = jdbc.query("select * from (" + ACCESS + """
+            var rows = jdbc.query("select * from (" + access() + """
                 and v.id>? ) accessible
-                where (status='DRAFT' and (edit or publish)) or (status='PUBLISHED' and (edit or publish or assign))
+                where (not archived and ((status='DRAFT' and (edit or publish)) or (status='PUBLISHED' and (edit or publish or assign))))
+                  or (archived and latest and publish)
                 order by revision_id limit ?
                 """, (rs, n) -> row(rs), rights.teacher(), rights.membership(), scope.clazz(),
                 rights.teacher(), rights.membership(), scope.clazz(), rights.teacher(), rights.membership(),
@@ -157,7 +166,7 @@ public class InstitutionalContentService {
             require(runtime.rights(actor, scope.institution(), scope.clazz()).student());
             var rows = jdbc.query("""
                 select d.id,v.resource_id,v.id,v.revision_number,v.title,v.category
-                """ + STUDENT_ACCESS + " and a.delivery_id>? order by a.delivery_id limit ?",
+                """ + studentAccess() + " and a.delivery_id>? order by a.delivery_id limit ?",
                 (rs, n) -> new Delivery(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getInt(4),
                     rs.getString(5), rs.getString(6)), actor.userId(), scope.clazz(), scope.institution(), after, limit + 1);
             return InstitutionalEvaluationCatalog.page(rows, limit, Delivery::deliveryId);
@@ -238,13 +247,12 @@ public class InstitutionalContentService {
     private void readAccess(SessionPrincipal actor, Scope scope, Revision revision, Long delivery) {
         if (delivery != null) {
             require(runtime.rights(actor, scope.institution(), scope.clazz()).student());
-            require(Boolean.TRUE.equals(jdbc.queryForObject("select exists(select 1 " + STUDENT_ACCESS
+            require(Boolean.TRUE.equals(jdbc.queryForObject("select exists(select 1 " + studentAccess()
                 + " and a.delivery_id=? and v.resource_id=? and v.id=?)", Boolean.class,
                 actor.userId(), scope.clazz(), scope.institution(), delivery, revision.contentId(), revision.revisionId())));
             return;
         }
-        Row row = access(actor, scope, revision);
-        require(row.canEdit() || (row.status().equals(PUBLISHED) && (row.canPublish() || row.canAssign())));
+        require(access(actor, scope, revision).readable());
     }
 
     private Row authorize(SessionPrincipal actor, Scope scope, Revision revision, Action action) {
@@ -252,7 +260,7 @@ public class InstitutionalContentService {
             require(runtime.rights(actor, scope.institution(), scope.clazz()).teacher());
             return null;
         }
-        Row row = access(actor, scope, revision);
+        Row row = access(actor, scope, revision).row();
         require(switch (action.faculty) {
             case "EDIT_DRAFT" -> row.canEdit();
             case "PUBLISH" -> row.canPublish();
@@ -262,19 +270,127 @@ public class InstitutionalContentService {
         return row;
     }
 
-    private Row access(SessionPrincipal actor, Scope scope, Revision revision) {
+    private Access access(SessionPrincipal actor, Scope scope, Revision revision) {
         Rights rights = runtime.rights(actor, scope.institution(), scope.clazz());
         require(rights.teachingRole());
-        return one(jdbc.query(ACCESS + " and r.id=? and v.id=?", (rs, n) -> row(rs),
+        return one(jdbc.query(access() + " and r.id=? and v.id=?", (rs, n) -> {
+                boolean edit = rs.getBoolean("edit"), publish = rs.getBoolean("publish"), assign = rs.getBoolean("assign");
+                return new Access(row(rs), edit || (PUBLISHED.equals(rs.getString("status")) && (publish || assign)), publish, assign);
+            },
             rights.teacher(), rights.membership(), scope.clazz(), rights.teacher(), rights.membership(),
             scope.clazz(), rights.teacher(), rights.membership(), scope.clazz(), rights.membership(),
             scope.institution(), revision.contentId(), revision.revisionId()));
     }
 
     private static Row row(ResultSet rs) throws SQLException {
+        boolean archived = rs.getBoolean("archived");
         return new Row(rs.getLong("content_id"), rs.getLong("revision_id"), rs.getInt("revision_number"),
             rs.getLong("version"), rs.getString("status"), rs.getString("title"), rs.getString("category"),
-            rs.getBoolean("edit"), rs.getBoolean("publish"), rs.getBoolean("assign"), rs.getBoolean("assigned"));
+            rs.getBoolean("edit") && !archived, rs.getBoolean("publish") && !archived, rs.getBoolean("assign") && !archived,
+            rs.getBoolean("assigned"), archived, rs.getBoolean("latest") && rs.getBoolean("publish") && !archived);
+    }
+
+    private String access() {
+        return ACCESS.replace("{ARCHIVED}", runtime.closures()
+            ? "exists(select 1 from content_runtime.closures z where z.kind='ARCHIVE' and z.resource_id=r.id)" : "false");
+    }
+
+    private String studentAccess() {
+        if (!runtime.closures()) return STUDENT_ACCESS;
+        return STUDENT_ACCESS + """
+             and not exists(select 1 from content_runtime.closures z
+               where (z.kind='ARCHIVE' and z.resource_id=d.resource_id) or (z.kind='WITHDRAW' and z.delivery_id=d.id))
+            """;
+    }
+
+    public Page<ClassDelivery> classDeliveries(SessionPrincipal actor, Scope scope, long after, int limit) {
+        validatePage(after, limit);
+        return unit(actor, scope, null, false, null, () -> {
+            Rights rights = runtime.rights(actor, scope.institution(), scope.clazz());
+            require(rights.teacher());
+            boolean closures = runtime.closures();
+            var rows = jdbc.query("""
+                select d.id,d.resource_id,d.revision_id,v.revision_number,v.title,v.category,d.assigned_at,
+                  (select count(*) from content_runtime.recipients a where a.delivery_id=d.id),
+                  %s withdrawn, %s archived,
+                  r.author_membership_id=? or exists(select 1 from content_runtime.faculties x
+                    where x.resource_id=r.id and x.membership_id=? and x.faculty='ASSIGN' and %s) assigner
+                from content_runtime.deliveries d join content_runtime.revisions v on v.id=d.revision_id
+                join content_runtime.resources r on r.id=d.resource_id
+                where d.institution_id=? and d.class_id=? and d.id>? order by d.id limit ?
+                """.formatted(
+                    closures ? "exists(select 1 from content_runtime.closures z where z.kind='WITHDRAW' and z.delivery_id=d.id)" : "false",
+                    closures ? "exists(select 1 from content_runtime.closures z where z.kind='ARCHIVE' and z.resource_id=r.id)" : "false",
+                    ACTIVE_GRANT),
+                (rs, n) -> new ClassDelivery(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getInt(4), rs.getString(5),
+                    rs.getString(6), rs.getTimestamp(7).toInstant(), rs.getLong(8), rs.getBoolean(9), rs.getBoolean(10),
+                    closures && !rs.getBoolean(9) && !rs.getBoolean(10) && rs.getBoolean(11)),
+                rights.membership(), rights.membership(), scope.institution(), scope.clazz(), after, limit + 1);
+            return InstitutionalEvaluationCatalog.page(rows, limit, ClassDelivery::deliveryId);
+        });
+    }
+
+    /** Archivado: el recurso deja la biblioteca activa y el catálogo de los estudiantes; su historia se conserva. */
+    public Closure archive(SessionPrincipal actor, Scope scope, long content, Command command) {
+        if (command == null || command.operationId() == null || command.version() != null || command.text() != null) {
+            throw InstitutionalContentInput.invalid();
+        }
+        requireClosures();
+        UUID key = command.operationId();
+        return unit(actor, scope, new Revision(content, 0), true, key, () -> {
+            Long latest = jdbc.queryForObject("""
+                select max(id) from content_runtime.revisions where resource_id=? and institution_id=?
+                """, Long.class, content, scope.institution());
+            require(latest != null);
+            require(runtime.rights(actor, scope.institution(), scope.clazz()).teacher());
+            require(access(actor, scope, new Revision(content, latest)).manage());
+            return close(actor, scope, Action.ARCHIVE, key, content, null);
+        });
+    }
+
+    /** Retiro: los destinatarios dejan de ver el contenido asignado; la entrega y su historia permanecen. */
+    public Closure withdraw(SessionPrincipal actor, Scope scope, long delivery, Command command) {
+        if (command == null || command.operationId() == null || command.version() != null || command.text() != null) {
+            throw InstitutionalContentInput.invalid();
+        }
+        requireClosures();
+        UUID key = command.operationId();
+        return unit(actor, scope, null, true, key, () -> {
+            var target = one(jdbc.query("""
+                select resource_id,revision_id from content_runtime.deliveries where id=? and institution_id=? and class_id=?
+                """, (rs, n) -> new Revision(rs.getLong(1), rs.getLong(2)), delivery, scope.institution(), scope.clazz()));
+            require(!jdbc.queryForList("select id from content_runtime.resources where id=? and institution_id=? for update",
+                Long.class, target.contentId(), scope.institution()).isEmpty());
+            require(runtime.rights(actor, scope.institution(), scope.clazz()).teacher());
+            require(access(actor, scope, target).assigner());
+            return close(actor, scope, Action.WITHDRAW, key, target.contentId(), delivery);
+        });
+    }
+
+    private Closure close(SessionPrincipal actor, Scope scope, Action action, UUID key, long content, Long delivery) {
+        String hash = runtime.digest(runtime.encode(new ClosureRequest(action.name(), actor.userId(), scope.institution(),
+            scope.clazz(), content, delivery)));
+        Closure replay = replay(actor, scope, key, action, hash, Closure.class);
+        if (replay != null) return replay;
+        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+            select exists(select 1 from content_runtime.closures
+              where (kind='ARCHIVE' and resource_id=?) or (kind='WITHDRAW' and delivery_id=?))
+            """, Boolean.class, content, delivery))) throw conflict();
+        Rights rights = runtime.rights(actor, scope.institution(), scope.clazz());
+        begin(actor, scope, new Revision(content, 0), action, key, hash, rights.membership());
+        String kind = action == Action.ARCHIVE ? "ARCHIVE" : "WITHDRAW";
+        jdbc.update("""
+            insert into content_runtime.closures(kind,resource_id,institution_id,class_id,delivery_id,operation_id)
+            values(?,?,?,?,?,?)
+            """, kind, content, scope.institution(), scope.clazz(), delivery, key);
+        var closure = new Closure(key, kind, content, delivery);
+        seal(actor, action, key, closure, content, false);
+        require(runtime.rights(actor, scope.institution(), scope.clazz()).teacher());
+        return closure;
+    }
+
+    private void requireClosures() {
+        if (!installed() || !runtime.closures()) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
     }
 
     private Detail detail(Scope scope, Revision revision) {
@@ -383,6 +499,10 @@ public class InstitutionalContentService {
     }
 
     private Receipt replay(SessionPrincipal actor, Scope scope, UUID key, Action action, String hash) {
+        return replay(actor, scope, key, action, hash, Receipt.class);
+    }
+
+    private <T> T replay(SessionPrincipal actor, Scope scope, UUID key, Action action, String hash, Class<T> type) {
         var rows = jdbc.query("""
             select actor_id,institution_id,class_id,action,request_hash,result::text
             from content_runtime.operations where operation_id=?
@@ -392,7 +512,7 @@ public class InstitutionalContentService {
         Existing row = rows.get(0);
         if (row.actor() != actor.userId() || row.institution() != scope.institution() || row.clazz() != scope.clazz()
             || !row.action().equals(action.code()) || !row.hash().equals(hash)) throw conflict();
-        return runtime.decode(row.result(), Receipt.class);
+        return runtime.decode(row.result(), type);
     }
 
     private void begin(SessionPrincipal actor, Scope scope, Revision revision, Action action, UUID key,
@@ -406,16 +526,20 @@ public class InstitutionalContentService {
     }
 
     private void seal(SessionPrincipal actor, Action action, UUID key, Receipt receipt, boolean replacement) {
+        seal(actor, action, key, receipt, receipt.contentId(), replacement);
+    }
+
+    private void seal(SessionPrincipal actor, Action action, UUID key, Object receipt, long contentId, boolean replacement) {
         var event = SystemLog.builder().category(LogCategory.CONCEPT_CONTENT).eventType(replacement ? LogEventType.CONCEPT_MATERIAL_REPLACED : action.event)
             .severity(LogSeverity.INFO).actorUserId(actor.userId()).actorRole(actor.role()).targetType("ConceptContent")
-            .targetId(receipt.contentId()).action(action.code()).description(action.code()).outcome("SUCCESS")
+            .targetId(contentId).action(action.code()).description(action.code()).outcome("SUCCESS")
             .correlationId(key).build();
         audit.persist(event);
         jdbc.execute("set local synchronous_commit=on");
         if (jdbc.update("""
             update content_runtime.operations set result=?::jsonb,audit_id=?,committed_at=clock_timestamp(),resource_id=?
             where operation_id=? and result is null
-            """, runtime.encode(receipt), event.getId(), receipt.contentId(), key) != 1) {
+            """, runtime.encode(receipt), event.getId(), contentId, key) != 1) {
             throw new IllegalStateException("Content receipt missing");
         }
     }

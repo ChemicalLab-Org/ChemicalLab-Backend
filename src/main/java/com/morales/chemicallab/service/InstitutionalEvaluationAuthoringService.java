@@ -88,6 +88,11 @@ public class InstitutionalEvaluationAuthoringService {
         });
     }
 
+    /** Lectura del contenido de una revisión propia, también publicada (pantalla docente original). */
+    public Draft content(SessionPrincipal actor, Scope scope) {
+        return runtime.installed() ? nativeAuthoring.content(actor, scope) : read(actor, scope);
+    }
+
     public Receipt write(SessionPrincipal actor, Scope scope, Action action, byte[] body) {
         if (runtime.installed()) return nativeAuthoring.write(actor, scope, action, command(action,input(body)));
         return unit(actor, true, ctl -> {

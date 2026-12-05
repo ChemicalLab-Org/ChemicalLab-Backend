@@ -40,7 +40,8 @@ public class EvaluationRuntimeExecution {
                    case when ? then
                      not exists(select 1 from evaluation_runtime.deliveries w where w.resource_id=s.id and w.due_at>t.at)
                      and not exists(select 1 from evaluation_runtime.attempts x where x.resource_id=s.id and not x.grade_closed)
-                   else false end root_closed
+                   else false end root_closed,
+                   %s withdrawn
             from evaluation_runtime.deliveries d
             join evaluation_runtime.resources s on s.id=d.resource_id
             join evaluation_runtime.revisions v on v.id=d.revision_id and v.status='PUBLISHED'
@@ -53,10 +54,13 @@ public class EvaluationRuntimeExecution {
             cross join t where d.id=? and d.resource_id=? and d.revision_id=? and d.institution_id=? and d.class_id=?
                 and v.published_at<=t.at and (?::bigint is null or a.id is not null) and %s and %s
             for share of u
-            """.formatted(ROLE,EPISODE), scope.action()==Action.READ_CORRECTION,scope.recipientAccountId(),scope.attemptId(),
+            """.formatted(runtime.closed("s.id","d.id"),ROLE,EPISODE), scope.action()==Action.READ_CORRECTION,scope.recipientAccountId(),scope.attemptId(),
             scope.deliveryId(),scope.evaluationId(),scope.revisionId(),scope.institutionId(),scope.classId(),scope.attemptId());
         require(rows.size()==1);
         var row=rows.get(0);
+        // A withdrawn delivery or archived evaluation admits no new start. An attempt already
+        // in progress keeps the deadline fixed at its start (T05); the teacher's review is unchanged.
+        boolean withdrawn=Boolean.TRUE.equals(row.get("withdrawn"));
         boolean available=Boolean.TRUE.equals(row.get("available"));
         boolean started=Boolean.TRUE.equals(row.get("started"));
         String status=(String)row.get("attempt_status");
@@ -64,12 +68,12 @@ public class EvaluationRuntimeExecution {
         boolean closed=Boolean.TRUE.equals(row.get("grade_closed"));
         Projection projection=switch (scope.action()) {
             case READ_DELIVERY -> {
-                if (own && available) yield Projection.DELIVERY_WITHOUT_CORRECTION;
+                if (own && available && !withdrawn) yield Projection.DELIVERY_WITHOUT_CORRECTION;
                 require(rights.teacher() || rights.admin());
                 yield Projection.SUPERVISION_METADATA;
             }
             case START_OWN_ATTEMPT -> {
-                require(available);
+                require(available && !withdrawn);
                 yield Projection.DELIVERY_WITHOUT_CORRECTION;
             }
             case READ_OWN_ATTEMPT, SUBMIT_OWN_ATTEMPT, SAVE_OWN_ANSWER -> {
