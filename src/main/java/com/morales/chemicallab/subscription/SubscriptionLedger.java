@@ -165,6 +165,77 @@ public class SubscriptionLedger implements InitializingBean {
                 }).single();
     }
 
+    public record PaymentMethod(String brand, String lastFour) {}
+    public record Billing(String mode, boolean paymentsEnabled, long institutionId, String name, Plan plan, String state,
+                          String detail, boolean paymentPrepared, OffsetDateTime trialStart, OffsetDateTime trialEnd,
+                          OffsetDateTime firstChargeAt, OffsetDateTime nextCharge, BigDecimal nextAmount, String currency,
+                          PaymentMethod paymentMethod, String lastRejection, String authorization,
+                          OffsetDateTime paidUntil, OffsetDateTime courtesyUntil, boolean canPrepare, boolean canCancel,
+                          boolean canChangeMethod, String checkoutUrl, int activeUsers, long usedBytes) {}
+    public record InvoiceRow(long id, OffsetDateTime date, OffsetDateTime periodStart, OffsetDateTime periodEnd,
+                             BigDecimal amount, String currency, String status, OffsetDateTime paidAt, String reference,
+                             String rejectionCategory, String brand, String lastFour) {}
+    public record InvoicePage(List<InvoiceRow> items, Long nextBefore) {}
+
+    /**
+     * Resumen de facturación del panel del colegio. Estados comerciales: TRIAL, PAYMENT_PREPARED, ACTIVE,
+     * PAYMENT_FAILED, CANCELLATION_REQUESTED y EXPIRED; "detail" conserva el estado técnico de overview.
+     */
+    public Billing billing(long school, long actor) {
+        var o = overview(school, actor);
+        record Current(OffsetDateTime firstChargeAt, String providerStatus, boolean open, String lastStatus,
+                       String lastRejection, String brand, String lastFour) {}
+        var current = sql.sql("""
+                SELECT c.first_charge_at,c.provider_status,c.closed_at IS NULL AND c.cancel_requested_at IS NULL open,
+                    last.status last_status,last.rejection_category last_rejection,m.method_brand brand,m.card_last_four last_four
+                FROM subscription_runtime.contract c
+                LEFT JOIN LATERAL (SELECT status,rejection_category FROM subscription_runtime.invoice b WHERE b.contract_ref=c.ref
+                    ORDER BY b.starts_at DESC,b.seq DESC LIMIT 1) last ON true
+                LEFT JOIN LATERAL (SELECT method_brand,card_last_four FROM subscription_runtime.invoice b
+                    WHERE b.contract_ref=c.ref AND b.method_brand IS NOT NULL ORDER BY b.seq DESC LIMIT 1) m ON true
+                WHERE c.institution_id=:school AND c.provider_mode=:mode ORDER BY c.created_at DESC LIMIT 1
+                """).param("school", school).param("mode", settings.mode().name())
+                .query((rs, n) -> new Current(rs.getObject("first_charge_at", OffsetDateTime.class), rs.getString("provider_status"),
+                        rs.getBoolean("open"), rs.getString("last_status"), rs.getString("last_rejection"), rs.getString("brand"),
+                        rs.getString("last_four"))).optional().orElse(null);
+        boolean covered = o.paidUntil() != null || o.courtesyUntil() != null;
+        boolean failed = current != null && current.open() && "FAILED".equals(current.lastStatus());
+        String state = switch (o.status()) {
+            case "CANCELLATION_PENDING", "CANCELLED_PAID" -> "CANCELLATION_REQUESTED";
+            case "PAYMENT_PREPARED" -> "PAYMENT_PREPARED";
+            case "TRIAL", "AWAITING_ENABLEMENT" -> "TRIAL";
+            default -> failed ? "PAYMENT_FAILED"
+                    : covered || "AUTHORIZED_UNPAID".equals(o.status()) ? "ACTIVE" : "EXPIRED";
+        };
+        var method = current != null && current.brand() != null ? new PaymentMethod(current.brand(), current.lastFour()) : null;
+        return new Billing(o.mode(), o.paymentsEnabled(), school, o.name(), o.plan(), state, o.status(),
+                "PAYMENT_PREPARED".equals(o.status()), o.trialStart(), o.trialEnd(), current == null ? null : current.firstChargeAt(),
+                o.nextCharge(), o.nextCharge() == null ? null : o.plan().monthlyAmount(), o.plan().currency(), method,
+                failed ? current.lastRejection() : null, current != null && current.open() ? current.providerStatus() : null,
+                o.paidUntil(), o.courtesyUntil(), o.canContract(), o.canCancel(), false, o.checkoutUrl(),
+                o.activeUsers(), o.usedBytes());
+    }
+
+    public InvoicePage invoices(long school, long actor, long before) {
+        checkReader(school, actor);
+        var rows = sql.sql("""
+                SELECT b.seq id,b.starts_at date,b.starts_at period_start,b.ends_at period_end,
+                    coalesce(b.amount,p.monthly_amount) amount,CAST(coalesce(b.currency,p.currency) AS text) currency,
+                    CASE b.status WHEN 'APPROVED' THEN 'APPROVED' WHEN 'FAILED' THEN 'REJECTED'
+                        WHEN 'REVERSED' THEN 'REFUNDED' ELSE 'PENDING' END status,
+                    CASE WHEN b.status IN ('APPROVED','REVERSED') THEN b.approved_at END paid_at,
+                    coalesce(b.payment_id,b.id) reference,
+                    CASE WHEN b.status='FAILED' THEN b.rejection_category END rejection_category,
+                    b.method_brand brand,CAST(b.card_last_four AS text) last_four
+                FROM subscription_runtime.invoice b JOIN subscription_runtime.contract c ON c.ref=b.contract_ref
+                JOIN subscription_runtime.plan p ON p.version=c.plan_version
+                WHERE c.institution_id=:school AND c.provider_mode=:mode AND b.seq<:before
+                ORDER BY b.seq DESC LIMIT 21
+                """).param("school", school).param("mode", settings.mode().name()).param("before", before)
+                .query(InvoiceRow.class).list();
+        return rows.size() <= 20 ? new InvoicePage(rows, null) : new InvoicePage(rows.subList(0, 20), rows.get(19).id());
+    }
+
     public List<Operation> history(long school, long actor, long before) {
         checkReader(school, actor);
         return sql.sql("""

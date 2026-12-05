@@ -63,6 +63,17 @@ class SubscriptionController {
         return fresh(ledger.overview(school, actor.userId()));
     }
 
+    @GetMapping(SCHOOL + "/billing")
+    ResponseEntity<SubscriptionLedger.Billing> billing(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school) {
+        return fresh(ledger.billing(school, actor.userId()));
+    }
+
+    @GetMapping(SCHOOL + "/invoices")
+    ResponseEntity<SubscriptionLedger.InvoicePage> invoices(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long school, @RequestParam(defaultValue = "9223372036854775807") long before) {
+        return fresh(ledger.invoices(school, actor.userId(), before));
+    }
+
     @GetMapping(SCHOOL + "/operations")
     ResponseEntity<List<SubscriptionLedger.Operation>> operations(@AuthenticationPrincipal SessionPrincipal actor,
             @PathVariable long school, @RequestParam(defaultValue = "9223372036854775807") long before) {
