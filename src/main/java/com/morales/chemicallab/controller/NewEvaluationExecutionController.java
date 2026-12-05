@@ -39,6 +39,9 @@ public class NewEvaluationExecutionController {
     public ResponseEntity<Receipt> save(@AuthenticationPrincipal SessionPrincipal actor,@PathVariable Map<String,String> ids,@Valid @RequestBody Save body){return write(actor,ids,"SAVE",null,body.operationId(),body.answer(),null,null,null,null);}
     @PostMapping("/own-attempts/{attemptId}/submit")
     public ResponseEntity<Receipt> submit(@AuthenticationPrincipal SessionPrincipal actor,@PathVariable Map<String,String> ids,@Valid @RequestBody Submit body){return write(actor,ids,"SUBMIT",null,body.operationId(),null,body.answers(),null,null,null);}
+    /** Sale del intento: lo envía con las respuestas ya guardadas, aunque falten abiertas obligatorias. */
+    @PostMapping("/own-attempts/{attemptId}/exit")
+    public ResponseEntity<Receipt> exit(@AuthenticationPrincipal SessionPrincipal actor,@PathVariable Map<String,String> ids,@Valid @RequestBody Command body){return write(actor,ids,"EXIT",null,body.operationId(),null,null,null,null,null);}
     @PostMapping("/attempts/{attemptId}/review/answers/{answerId}")
     public ResponseEntity<Receipt> grade(@AuthenticationPrincipal SessionPrincipal actor,@PathVariable Map<String,String> ids,@Valid @RequestBody InstitutionalAttemptReview.Grade body){return write(actor,ids,"GRADE",id(ids,"answerId"),body.operationId(),null,null,body.score(),null,body.feedback());}
     @PostMapping("/attempts/{attemptId}/review/complete")

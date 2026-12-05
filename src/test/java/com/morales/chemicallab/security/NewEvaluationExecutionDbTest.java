@@ -229,6 +229,17 @@ class NewEvaluationExecutionDbTest {
         assertThat(state()).isEqualTo(before);
         submit(q,a,op(),List.of(answer(q,17,null,"Required")));assertThat(own(q,a).path("status").asText()).isEqualTo("PENDING_MANUAL_REVIEW");
     }
+    @Test void exitFinishesWithSavedAnswersWithoutRequiringOpenQuestionsAndReplaysOnlyItself() throws Exception {
+        long a=begun();save(q,a,op(),18,31L,null);
+        denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(op())));
+        UUID key=op();var exited=ok(send("POST",h.pupil,q,"/own-attempts/"+a+"/exit",body(key)));
+        assertThat(exited.path("status").asText()).isEqualTo("PENDING_MANUAL_REVIEW");
+        assertThat(ok(send("POST",h.pupil,q,"/own-attempts/"+a+"/exit",body(key)))).isEqualTo(exited);
+        assertThat(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(key)).statusCode()).isEqualTo(409);
+        denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/exit",body(op())));
+        assertThat(own(q,a).path("answers").toString()).contains("31");
+        assertThat(count("select count(*) from system_logs where correlation_id=? and outcome='SUCCESS' and action='SUBMIT_NEW_EXECUTION' and description='EXIT_NEW_EXECUTION'",key)).isEqualTo(1);
+    }
     @Test void coTeachingRevocationAdminAndSelfGradingRequireCurrentFaculties() throws Exception {
         long a=begun();submit(q,a,op(),List.of(answer(q,17,null,"Original")));
         for(String token:List.of(h.pupil,h.peer,h.admin)) {denied(send("GET",token,q,review(a),null));denied(send("POST",token,q,review(a)+"/answers/17",body(op(),"score",1)));}
