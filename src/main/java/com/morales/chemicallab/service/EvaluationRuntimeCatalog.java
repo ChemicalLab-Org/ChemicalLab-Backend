@@ -41,7 +41,7 @@ public class EvaluationRuntimeCatalog {
             return page(jdbc.query("""
                 with t as (select statement_timestamp() at)
                 select d.id,d.resource_id,d.revision_id,v.payload->'resource'->>'title',d.starts_at,d.due_at,
-                    t.at<d.due_at,s.max_attempts-ledger.used,ledger.active
+                    t.at<d.due_at,s.max_attempts-ledger.used,ledger.active,%s closed
                 from evaluation_runtime.recipients r join evaluation_runtime.deliveries d on d.id=r.delivery_id
                 join evaluation_runtime.revisions v on v.id=d.revision_id and v.status='PUBLISHED'
                 join evaluation_runtime.resources s on s.id=d.resource_id
@@ -55,9 +55,9 @@ public class EvaluationRuntimeCatalog {
                   and d.starts_at<=t.at and (t.at<d.due_at or ledger.had_attempt) and (not %s or ledger.had_attempt)
                   and %s and %s
                 order by d.id limit ?
-                """.formatted(RECIPIENT,runtime.closed("s.id","d.id"),ROLE,EPISODE),(rs,n)->new Delivery(rs.getLong(1),rs.getLong(2),rs.getLong(3),
+                """.formatted(runtime.closed("s.id","d.id"),RECIPIENT,runtime.closed("s.id","d.id"),ROLE,EPISODE),(rs,n)->new Delivery(rs.getLong(1),rs.getLong(2),rs.getLong(3),
                 rs.getString(4),rs.getTimestamp(5).toInstant(),rs.getTimestamp(6).toInstant(),rs.getBoolean(7),
-                rs.getInt(8),rs.getBoolean(9)),actor.userId(),institution,clazz,after,limit+1),limit,Delivery::deliveryId);
+                rs.getInt(8),rs.getBoolean(9),rs.getBoolean(10)),actor.userId(),institution,clazz,after,limit+1),limit,Delivery::deliveryId);
         });
     }
 
