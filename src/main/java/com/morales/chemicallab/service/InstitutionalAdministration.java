@@ -66,7 +66,13 @@ public class InstitutionalAdministration {
 
     public record Access(boolean adopted, boolean enabled, boolean platform) {}
     public record Roles(boolean schoolAdministrator, boolean teacher, boolean student, long teacherSchools,
-                        String teacherSchoolName) {}
+                        String teacherSchoolName, List<TeachingSchool> schools) {}
+    /**
+     * Colegio donde la cuenta tiene el rol DOCENTE, con su estado actual: ACTIVE, SUSPENDED (colegio o
+     * pertenencia suspendidos) o EXPIRED (pertenencia, rol o vigencia institucional terminados). Solo
+     * describe pertenencias propias; no concede acceso, que cada petición vuelve a comprobar.
+     */
+    public record TeachingSchool(long institutionId, String name, String status) {}
     public record AccountCommand(UUID operationId, String username, String displayName,
                                  @Email @Size(max=254) String email, String temporaryPassword) {}
     public record AccountReceipt(long membershipId, String username) {}
@@ -100,7 +106,7 @@ public class InstitutionalAdministration {
     }
 
     private Roles rolesForActor(SessionPrincipal actor) {
-        return jdbc.queryForObject("""
+        var roles = jdbc.queryForObject("""
             select coalesce(bool_or(g.role in ('ADMIN_INSTITUCION','GESTOR_USUARIOS','COORDINADOR_ACADEMICO')),false),
                    coalesce(bool_or(g.role='DOCENTE'),false),
                    coalesce(bool_or(g.role='ESTUDIANTE'),false),
@@ -113,8 +119,25 @@ public class InstitutionalAdministration {
             cross join (select statement_timestamp() at) t
             where m.account_id=? and
             """ + EvaluationRuntime.ROLE, (rs, n) -> new Roles(rs.getBoolean(1), rs.getBoolean(2),
-                    rs.getBoolean(3), rs.getLong(4), rs.getString(5)),
+                    rs.getBoolean(3), rs.getLong(4), rs.getString(5), List.of()),
             actor.userId());
+        var schools = jdbc.query("""
+            with t as (select statement_timestamp() at)
+            select i.id, i.name,
+              case when not i.active or not m.active or not u.active then 'SUSPENDED'
+                   when (m.valid_until is not null and m.valid_until<=t.at) or (g.valid_until is not null and g.valid_until<=t.at)
+                     then 'EXPIRED' else 'ACTIVE' end
+            from evaluation_runtime.memberships m join user_accounts u on u.id=m.account_id
+            join evaluation_runtime.institutions i on i.id=m.institution_id
+            join evaluation_runtime.roles g on g.membership_id=m.id and g.institution_id=m.institution_id
+            cross join t
+            where m.account_id=? and g.role='DOCENTE' and g.revoked_at is null and g.valid_from<=t.at and m.valid_from<=t.at
+            order by i.name, i.id limit 50
+            """, (rs, n) -> new TeachingSchool(rs.getLong(1), rs.getString(2), rs.getString(3)), actor.userId())
+            .stream().map(school -> "ACTIVE".equals(school.status()) && subscriptions.blocked(school.institutionId())
+                ? new TeachingSchool(school.institutionId(), school.name(), "EXPIRED") : school).toList();
+        return new Roles(roles.schoolAdministrator(), roles.teacher(), roles.student(), roles.teacherSchools(),
+            roles.teacherSchoolName(), schools);
     }
 
     public AccountReceipt createTeacher(SessionPrincipal actor, long institution, AccountCommand input) {
@@ -169,9 +192,10 @@ public class InstitutionalAdministration {
                   (select count(*) from evaluation_runtime.resources r where r.institution_id=t.institution
                     and r.origin_class_id=t.clazz and r.author_account_id=t.actor),
                   (select count(distinct d.resource_id) from evaluation_runtime.deliveries d
-                    where d.institution_id=t.institution and d.class_id=t.clazz and d.starts_at<=t.at and d.due_at>t.at)
+                    where d.institution_id=t.institution and d.class_id=t.clazz and d.starts_at<=t.at and d.due_at>t.at
+                    and not %s)
                 from t
-                """.formatted(EvaluationRuntime.ROLE, EvaluationRuntime.EPISODE),
+                """.formatted(EvaluationRuntime.ROLE, EvaluationRuntime.EPISODE, runtime.closed("d.resource_id", "d.id")),
                 (rs, n) -> new RosterSummary(rs.getLong(1), rs.getLong(2), rs.getLong(3)), institution, clazz, actor.userId());
         });
     }
@@ -215,7 +239,8 @@ public class InstitutionalAdministration {
 
     private long requireRosterTeacher(SessionPrincipal actor, long institution, long clazz) {
         var rights = runtime.rights(actor, institution, clazz);
-        if (!rights.teacher() || rolesForActor(actor).teacherSchools() != 1) throw denied();
+        // F02: a teacher may belong to several schools. Authority is per institution and class only.
+        if (!rights.teacher()) throw denied();
         return rights.membership();
     }
 
