@@ -140,7 +140,8 @@ public class NewEvaluationExecutionService {
                     JsonNode value=answers.path(Long.toString(x.id()));boolean reviewed=value.path("reviewed").asBoolean();
                     return new CorrectedAnswer(revision,x.id(),x.text(),x.type(),nullableLong(value,"option"),nullableText(value,"text"),x.open()?null:value.path("correct").asBoolean(),
                         x.open()&&!reviewed?null:nullableInt(value,"points"),reviewed?nullableText(value,"feedback"):null,
-                        x.open()?null:x.options().stream().filter(PublishedEvaluationContent.Option::correct).map(PublishedEvaluationContent.Option::text).findFirst().orElse(null),x.explanation());
+                        x.open()?null:x.options().stream().filter(PublishedEvaluationContent.Option::correct).map(PublishedEvaluationContent.Option::text).findFirst().orElse(null),x.explanation(),
+                        x.open()?null:x.options().stream().filter(o->Long.valueOf(o.id()).equals(nullableLong(value,"option"))).map(PublishedEvaluationContent.Option::text).findFirst().orElse(null),x.points());
                 }).toList();
                 return new Correction(scope(q),id,(Integer)a.get("score"),(Integer)a.get("max_score"),(BigDecimal)a.get("final_score"),(String)a.get("overall_feedback"),corrected);
             }
@@ -160,8 +161,12 @@ public class NewEvaluationExecutionService {
     }
 
     public Receipt write(SessionPrincipal actor,long institution,long clazz,long evaluation,long delivery,long revision,Long id,
-        String operation,Long child,UUID key,Answer answer,List<Answer> submitted,Integer score,BigDecimal amount,String text) {
+        String command,Long child,UUID key,Answer answer,List<Answer> submitted,Integer score,BigDecimal amount,String text) {
         if(key==null)throw denied();
+        // Salir del intento lo envía con lo ya guardado: es un SUBMIT (mismo contrato, idempotencia y auditoría)
+        // que no recibe respuestas ni exige las abiertas obligatorias, como la salida del recorrido original.
+        boolean exit="EXIT".equals(command);
+        String operation=exit?"SUBMIT":command;
         return executionUnit(actor,institution,evaluation,true,key,ctl->{
             boolean nativeRuntime=EvaluationRuntime.SCHEMA.equals(ctl);
             boolean teacher=Set.of("GRADE","COMPLETE","ADD","REMOVE","FEEDBACK","CLOSE").contains(operation);
@@ -169,6 +174,7 @@ public class NewEvaluationExecutionService {
             Map<String,Object> input=new TreeMap<>();input.put("engine","NEW_V1");input.put("operation",operation);input.put("actor",actor.userId());input.put("recipient",q.recipientAccountId());
             input.put("institution",institution);input.put("class",clazz);input.put("evaluation",evaluation);input.put("delivery",delivery);input.put("revision",revision);input.put("attempt",id);
             input.put("child",child);input.put("answer",answer);input.put("answers",submitted);input.put("score",score);input.put("amount",amount);input.put("text",text);
+            if(exit){if(submitted!=null && !submitted.isEmpty())throw denied();input.put("exit",true);}
             String encoded=encode(input);
             String auditAction=operation+"_NEW_EXECUTION";
             Action recover=teacher?Action.REVIEW_ATTEMPT:Action.READ_OWN_ATTEMPT;
@@ -210,13 +216,13 @@ public class NewEvaluationExecutionService {
             var prior=id==null?null:attempt(ctl,id);
             long target;String previousStatus=prior==null?null:(String)prior.get("status");
             if(operation.equals("START"))target=start(ctl,q,bound,content);
-            else {target=id;mutate(ctl,q,prior,bound,content,operation,child,answer,submitted,score,amount,text,actor.userId());}
+            else {target=id;mutate(ctl,q,prior,bound,content,operation,exit,child,answer,submitted,score,amount,text,actor.userId());}
             var changed=attempt(ctl,target);
             Long resultChild=child;
             if(operation.equals("ADD"))resultChild=Long.valueOf(tree(changed.get("adjustments").toString()).size());
             if(operation.equals("SAVE"))resultChild=answer.questionId();
             Receipt result=new Receipt(key,target,resultChild,(String)changed.get("status"),number(changed,"attempt_number").intValue(),(Boolean)changed.get("grade_closed"),time(changed,"started_at"),time(changed,"submitted_at"));
-            var event=event(actor,type(operation),operation,evaluation,key);audit.persist(event);
+            var event=event(actor,type(operation),operation,evaluation,key);if(exit)event.setDescription("EXIT_NEW_EXECUTION");audit.persist(event);
             if(operation.equals("SUBMIT") && changed.get("status").equals("PENDING_MANUAL_REVIEW"))audit.persist(event(actor,LogEventType.EVALUATION_ATTEMPT_PENDING_REVIEW,"PENDING_REVIEW",evaluation,key));
             if(operation.equals("GRADE") && !"GRADED".equals(previousStatus) && changed.get("status").equals("GRADED"))audit.persist(event(actor,LogEventType.EVALUATION_REVIEW_COMPLETED,"REVIEW_COMPLETED",evaluation,key));
             entities.flush();jdbc.execute("set local synchronous_commit=on");
@@ -262,7 +268,7 @@ public class NewEvaluationExecutionService {
         return jdbc.queryForObject("insert into "+ctl+".attempts(resource_id,evaluation_id,institution_id,class_id,delivery_id,revision_id,recipient_id,account_id,enrollment_id,root_version,attempt_number,payload_checksum,configuration,question_order,started_at,deadline) values(?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?) returning id",Long.class,
             binding.get("resource_id"),q.evaluationId(),q.institutionId(),q.classId(),q.deliveryId(),q.revisionId(),binding.get("recipient_id"),q.recipientAccountId(),binding.get("enrollment_id"),binding.get("root_version"),used+1,binding.get("payload_checksum"),content.configuration.toString(),encode(order),Timestamp.from(start),deadline==null?null:Timestamp.from(deadline));
     }
-    private void mutate(String ctl,Request q,Map<String,Object> a,Map<String,Object> bound,PublishedEvaluationContent content,String operation,Long child,Answer answer,List<Answer> submitted,Integer score,BigDecimal amount,String text,long actor) {
+    private void mutate(String ctl,Request q,Map<String,Object> a,Map<String,Object> bound,PublishedEvaluationContent content,String operation,boolean exit,Long child,Answer answer,List<Answer> submitted,Integer score,BigDecimal amount,String text,long actor) {
         validateFrozen(a,bound,content);
         ObjectNode answers=object(a,"answers");ArrayNode adjustments=(ArrayNode)tree(a.get("adjustments").toString());Instant now=now();
         boolean student=operation.equals("SAVE") || operation.equals("SUBMIT");
@@ -278,7 +284,7 @@ public class NewEvaluationExecutionService {
                 if(submitted.size()>200)throw denied();Set<Long> seen=new HashSet<>();
                 for(Answer value:submitted){if(value==null || !seen.add(value.questionId()))throw denied();save(q,content,answers,value,order(a),cursor,now);}
             }
-            if(open)for(var question:content.questions)if(question.open() && question.required() && !answered(answers,question.id()))throw denied();
+            if(open && !exit)for(var question:content.questions)if(question.open() && question.required() && !answered(answers,question.id()))throw denied();
             for(var question:content.questions)if(question.open() && !answers.has(Long.toString(question.id())))answers.set(Long.toString(question.id()),json.createObjectNode().putNull("text").put("reviewed",false));
             a.put("submitted_at",Timestamp.from(now));recalculate(a,answers,adjustments,content,now);
             if(a.get("status").equals("GRADED")){a.put("grade_closed",true);a.put("grade_closed_at",Timestamp.from(now));}
