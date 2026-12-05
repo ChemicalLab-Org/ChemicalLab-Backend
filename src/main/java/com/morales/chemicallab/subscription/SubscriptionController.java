@@ -91,6 +91,25 @@ class SubscriptionController {
         return fresh(ledger.overview(school, actor.userId()));
     }
 
+    @PostMapping(SCHOOL + "/payment-method")
+    ResponseEntity<SubscriptionLedger.Billing> changeMethod(@AuthenticationPrincipal SessionPrincipal actor,
+                                                           @PathVariable long school, @RequestBody Map<String,Object> command) {
+        ledger.paymentsEnabled();
+        if (command.size() != 1 || !Boolean.TRUE.equals(command.get("confirmed"))) {
+            throw error(HttpStatus.BAD_REQUEST, "Confirme el cambio para abrir el checkout de Mercado Pago.");
+        }
+        workflow.changeMethod(school, actor.userId());
+        return fresh(ledger.billing(school, actor.userId()));
+    }
+
+    @PostMapping(SCHOOL + "/payment-method/cancel")
+    ResponseEntity<SubscriptionLedger.Billing> cancelMethodChange(@AuthenticationPrincipal SessionPrincipal actor,
+                                                                 @PathVariable long school) {
+        ledger.paymentsEnabled();
+        ledger.cancelMethodChange(school, actor.userId());
+        return fresh(ledger.billing(school, actor.userId()));
+    }
+
     @PostMapping(SCHOOL + "/cancel-renewal")
     ResponseEntity<SubscriptionLedger.Overview> cancel(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long school) {
         ledger.paymentsEnabled();

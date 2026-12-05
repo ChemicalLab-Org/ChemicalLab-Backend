@@ -101,9 +101,69 @@ class SubscriptionWorkflow {
             }
             ledger.reconciliationResult(contract, resolved);
         }
+        for (int i = 0; i < 4; i++) {
+            var batch = ledger.dueChanges();
+            if (batch.isEmpty()) break;
+            var change = batch.get(0);
+            boolean resolved = false;
+            try {
+                resolved = processChange(change);
+            } catch (RuntimeException ex) {
+                LOG.warn("Payment method change reconciliation deferred");
+            }
+            ledger.changeResult(change, resolved);
+        }
+    }
+
+    /**
+     * Cambio de método de pago: nueva autorización en Mercado Pago con primer cobro en la fecha del próximo cobro
+     * vigente. La anterior sigue cobrando hasta que la nueva queda autorizada; recién entonces se cancela.
+     */
+    void changeMethod(long school, long actor) {
+        String payerEmail = ledger.payerEmail(actor);
+        var change = ledger.requestMethodChange(school, actor);
+        if (change.sentAt() != null || change.cancelAt() != null) return;
+        try {
+            provider.verifySeller();
+        } catch (Unverified ex) {
+            ledger.audit(school, actor, null, "SELLER_UNVERIFIED", null);
+            return;
+        }
+        if (!ledger.claimChange(change)) return;
+        try {
+            var created = provider.create(change.ref(), change.institutionId(), change.plan().name(), change.plan().monthlyAmount(),
+                    change.plan().currency(), change.firstChargeAt(), payerEmail);
+            String id = checkedId(created.path("id").asText());
+            observeContract(change, provider.subscription(id), id);
+        } catch (Unverified ex) {
+            ledger.audit(school, actor, null, "METHOD_CHANGE_UNCERTAIN", null);
+        }
+    }
+
+    private boolean processChange(Contract change) {
+        if (change.sentAt() == null) {
+            ledger.closeUnsentChange(change);
+            return true;
+        }
+        String id = change.providerId();
+        if (id == null) {
+            List<String> ids = provider.find(change.ref(), change.plan().name());
+            if (ids.size() != 1) return false;
+            id = ids.get(0);
+        }
+        String status = observeContract(change, provider.subscription(id), id);
+        var current = ledger.change(change.ref());
+        if (current == null || current.closedAt() != null) return true;
+        if (!"cancelled".equals(status) && current.cancelAt() != null) {
+            provider.cancel(id);
+            return "cancelled".equals(observeContract(current, provider.subscription(id), id));
+        }
+        if ("pending".equals(status)) ledger.expireChange(current);
+        return true;
     }
 
     private boolean process(Contract contract) {
+        if (contract.change()) return processChange(contract);
         if (contract.sentAt() == null) {
             ledger.closeUnsent(contract);
             return true;
@@ -167,7 +227,9 @@ class SubscriptionWorkflow {
         String reference = node.path("external_reference").asText();
         try {
             UUID ref = UUID.fromString(reference);
-            return ref.toString().equals(reference) ? ledger.contract(ref) : null;
+            if (!ref.toString().equals(reference)) return null;
+            var contract = ledger.contract(ref);
+            return contract != null ? contract : ledger.change(ref);
         } catch (IllegalArgumentException ex) {
             return null;
         }
@@ -200,13 +262,20 @@ class SubscriptionWorkflow {
             checkout = url.toString();
         }
         var next = time(node, "next_payment_date");
-        if (!"cancelled".equals(status) && !firstChargeRespected(contract.firstChargeAt(), status, node, next, OffsetDateTime.now())) {
+        boolean respected = "cancelled".equals(status)
+                || firstChargeRespected(contract.firstChargeAt(), status, node, next, OffsetDateTime.now());
+        Long observedPayer = payer > 0 ? payer : null;
+        if (contract.change()) {
+            // Cambio de método: la autorización nueva solo reemplaza a la anterior si quedó autorizada con la fecha exacta.
+            return ledger.observeChange(contract, id, status, version, respected ? checkout : null, next, observedPayer, respected);
+        }
+        if (!respected) {
             // Sin checkout expuesto: la autorización se cancela en la reconciliación y nada se cobra antes de la fecha.
-            ledger.observeContract(contract, id, status, version, null, next, payer > 0 ? payer : null);
+            ledger.observeContract(contract, id, status, version, null, next, observedPayer);
             ledger.rejectFirstCharge(contract);
             return status;
         }
-        ledger.observeContract(contract, id, status, version, checkout, next, payer > 0 ? payer : null);
+        ledger.observeContract(contract, id, status, version, checkout, next, observedPayer);
         return status;
     }
 
@@ -243,7 +312,9 @@ class SubscriptionWorkflow {
             contract = recoverableContract(subscription, subscriptionId);
             if (contract == null) return false;
             observeContract(contract, subscription, subscriptionId);
+            // Un cambio de método aún no activado no tiene facturas propias: se reintenta tras su activación.
             contract = ledger.contract(contract.ref());
+            if (contract == null) return false;
         }
         require(contract.ref().toString().equals(invoice.path("external_reference").asText())
                 && contract.plan().currency().equals(invoice.path("currency_id").asText())

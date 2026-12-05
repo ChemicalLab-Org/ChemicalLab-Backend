@@ -32,7 +32,7 @@ public class SubscriptionLedger implements InitializingBean {
     public record Operation(long id, String event, String outcome, OffsetDateTime recordedAt) {}
     record Contract(UUID ref, long institutionId, long actorId, long authorityId, String mode, String providerId,
                     String status, OffsetDateTime sentAt, OffsetDateTime cancelAt, OffsetDateTime closedAt,
-                    int attempts, Plan plan, OffsetDateTime firstChargeAt, Long payer) {}
+                    int attempts, Plan plan, OffsetDateTime firstChargeAt, Long payer, UUID replaces, boolean change) {}
     record Notice(String kind, String resource, String requestId, int attempts) {}
 
     private static final String COLUMNS = """
@@ -171,7 +171,8 @@ public class SubscriptionLedger implements InitializingBean {
                           OffsetDateTime firstChargeAt, OffsetDateTime nextCharge, BigDecimal nextAmount, String currency,
                           PaymentMethod paymentMethod, String lastRejection, String authorization,
                           OffsetDateTime paidUntil, OffsetDateTime courtesyUntil, boolean canPrepare, boolean canCancel,
-                          boolean canChangeMethod, String checkoutUrl, int activeUsers, long usedBytes) {}
+                          boolean canChangeMethod, MethodChange methodChange, String checkoutUrl, int activeUsers,
+                          long usedBytes) {}
     public record InvoiceRow(long id, OffsetDateTime date, OffsetDateTime periodStart, OffsetDateTime periodEnd,
                              BigDecimal amount, String currency, String status, OffsetDateTime paidAt, String reference,
                              String rejectionCategory, String brand, String lastFour) {}
@@ -208,11 +209,13 @@ public class SubscriptionLedger implements InitializingBean {
                     : covered || "AUTHORIZED_UNPAID".equals(o.status()) ? "ACTIVE" : "EXPIRED";
         };
         var method = current != null && current.brand() != null ? new PaymentMethod(current.brand(), current.lastFour()) : null;
+        var change = openChange(school, actor);
         return new Billing(o.mode(), o.paymentsEnabled(), school, o.name(), o.plan(), state, o.status(),
                 "PAYMENT_PREPARED".equals(o.status()), o.trialStart(), o.trialEnd(), current == null ? null : current.firstChargeAt(),
                 o.nextCharge(), o.nextCharge() == null ? null : o.plan().monthlyAmount(), o.plan().currency(), method,
                 failed ? current.lastRejection() : null, current != null && current.open() ? current.providerStatus() : null,
-                o.paidUntil(), o.courtesyUntil(), o.canContract(), o.canCancel(), false, o.checkoutUrl(),
+                o.paidUntil(), o.courtesyUntil(), o.canContract(), o.canCancel(),
+                change == null && changeAllowed(school, actor), change, o.checkoutUrl(),
                 o.activeUsers(), o.usedBytes());
     }
 
@@ -292,6 +295,11 @@ public class SubscriptionLedger implements InitializingBean {
                     UPDATE subscription_runtime.contract SET cancel_requested_at=clock_timestamp(),reconcile_at=clock_timestamp()
                     WHERE institution_id=:school AND actor_id=:actor AND closed_at IS NULL AND cancel_requested_at IS NULL
                       AND (provider_status IS NULL OR provider_status='pending')
+                    """).param("school", school).param("actor", actor).update();
+            sql.sql("""
+                    UPDATE subscription_runtime.method_change SET cancel_requested_at=clock_timestamp(),reconcile_at=clock_timestamp(),
+                        outcome='WITHDRAWN'
+                    WHERE institution_id=:school AND actor_id=:actor AND closed_at IS NULL AND cancel_requested_at IS NULL
                     """).param("school", school).param("actor", actor).update();
         }
     }
@@ -392,6 +400,7 @@ public class SubscriptionLedger implements InitializingBean {
                 WHERE ref=:ref
                 """).param("ref", current.ref()).update();
         audit(school, actor, current.ref(), "CANCELLATION_REQUESTED", null);
+        withdrawChange(school, actor, "WITHDRAWN");
     }
 
     @Transactional
@@ -797,6 +806,221 @@ public class SubscriptionLedger implements InitializingBean {
                 rs.getString("provider_status"), rs.getObject("sent_at", OffsetDateTime.class),
                 rs.getObject("cancel_requested_at", OffsetDateTime.class), rs.getObject("closed_at", OffsetDateTime.class),
                 rs.getInt("attempts"), plan(rs), rs.getObject("first_charge_at", OffsetDateTime.class),
-                rs.getObject("provider_payer", Long.class));
+                rs.getObject("provider_payer", Long.class), rs.getObject("replaces", UUID.class), false);
+    }
+
+    private static Contract change(java.sql.ResultSet rs, int n) throws java.sql.SQLException {
+        return new Contract(rs.getObject("ref", UUID.class), rs.getLong("institution_id"), rs.getLong("actor_id"),
+                rs.getLong("authority_id"), rs.getString("provider_mode"), rs.getString("provider_id"),
+                rs.getString("provider_status"), rs.getObject("sent_at", OffsetDateTime.class),
+                rs.getObject("cancel_requested_at", OffsetDateTime.class), rs.getObject("closed_at", OffsetDateTime.class),
+                rs.getInt("attempts"), plan(rs), rs.getObject("first_charge_at", OffsetDateTime.class),
+                rs.getObject("provider_payer", Long.class), rs.getObject("contract_ref", UUID.class), true);
+    }
+
+    // ---- Cambio de método de pago (subscriptions-v3, sección 5) ----
+
+    private static final String CHANGE = """
+            SELECT m.*, %s FROM subscription_runtime.method_change m JOIN subscription_runtime.plan p ON p.version=m.plan_version
+            """.formatted(COLUMNS);
+    /** Margen mínimo antes del próximo cobro: para pedir el cambio, y para activarlo sin riesgo de doble cobro. */
+    static final java.time.Duration CHANGE_REQUEST_MARGIN = java.time.Duration.ofHours(72);
+    static final java.time.Duration CHANGE_ACTIVATION_MARGIN = java.time.Duration.ofHours(24);
+
+    public record MethodChange(String status, OffsetDateTime requestedAt, OffsetDateTime firstChargeAt, String checkoutUrl,
+                               boolean cancelRequested) {}
+
+    Contract change(UUID ref) {
+        return sql.sql(CHANGE + " WHERE m.ref=:ref AND m.provider_mode=:mode")
+                .param("ref", ref).param("mode", settings.mode().name()).query(SubscriptionLedger::change).optional().orElse(null);
+    }
+
+    /** Puede cambiar el método quien tiene autoridad, sobre un contrato autorizado y con margen hasta el próximo cobro. */
+    private boolean changeAllowed(long school, long actor) {
+        return settings.paymentsEnabled() && authority(school, actor) != null && sql.sql("""
+                SELECT EXISTS (SELECT 1 FROM subscription_runtime.contract c JOIN evaluation_runtime.institutions i ON i.id=c.institution_id
+                    WHERE c.institution_id=:school AND c.provider_mode=:mode AND i.active AND c.closed_at IS NULL
+                      AND c.cancel_requested_at IS NULL AND c.provider_status='authorized'
+                      AND c.next_charge>clock_timestamp()+make_interval(hours=>:margin))
+                """).param("school", school).param("mode", settings.mode().name())
+                .param("margin", (int) CHANGE_REQUEST_MARGIN.toHours()).query(Boolean.class).single();
+    }
+
+    MethodChange openChange(long school, long actor) {
+        return sql.sql("""
+                SELECT provider_status,created_at,first_charge_at,checkout_url,actor_id,cancel_requested_at
+                FROM subscription_runtime.method_change WHERE institution_id=:school AND provider_mode=:mode AND closed_at IS NULL
+                """).param("school", school).param("mode", settings.mode().name()).query((rs, n) -> new MethodChange(
+                        rs.getString("provider_status"), rs.getObject("created_at", OffsetDateTime.class),
+                        rs.getObject("first_charge_at", OffsetDateTime.class),
+                        "pending".equals(rs.getString("provider_status")) && rs.getLong("actor_id") == actor
+                                && rs.getObject("cancel_requested_at") == null && settings.paymentsEnabled()
+                                ? rs.getString("checkout_url") : null,
+                        rs.getObject("cancel_requested_at") != null)).optional().orElse(null);
+    }
+
+    @Transactional
+    public Contract requestMethodChange(long school, long actor) {
+        enabled();
+        lock(school);
+        long authority = requireAuthority(school, actor);
+        if (!agreements.mayActivateInstitution(school) || agreements.requiredOutstanding(actor, school)) {
+            throw error(HttpStatus.FORBIDDEN, "Revise las condiciones institucionales vigentes antes de continuar.");
+        }
+        var existing = sql.sql(CHANGE + " WHERE m.institution_id=:school AND m.closed_at IS NULL")
+                .param("school", school).query(SubscriptionLedger::change).optional().orElse(null);
+        if (existing != null) {
+            if (!existing.mode().equals(settings.mode().name())) throw error(HttpStatus.CONFLICT, "Hay una operación en otro entorno.");
+            if (existing.actorId() != actor || existing.cancelAt() != null) {
+                throw error(HttpStatus.CONFLICT, "Ya hay un cambio de método de pago en curso.");
+            }
+            return existing;
+        }
+        if (!changeAllowed(school, actor)) {
+            throw error(HttpStatus.CONFLICT, "El método de pago se puede cambiar con una suscripción autorizada y al menos 3 días antes del próximo cobro.");
+        }
+        var ref = sql.sql("""
+                INSERT INTO subscription_runtime.method_change(contract_ref,institution_id,plan_version,actor_id,authority_id,
+                    provider_mode,first_charge_at)
+                SELECT ref,institution_id,plan_version,:actor,:authority,provider_mode,next_charge
+                FROM subscription_runtime.contract WHERE institution_id=:school AND closed_at IS NULL
+                RETURNING ref
+                """).param("school", school).param("actor", actor).param("authority", authority).query(UUID.class).single();
+        audit(school, actor, null, "METHOD_CHANGE_REQUESTED", null);
+        return change(ref);
+    }
+
+    @Transactional
+    public void cancelMethodChange(long school, long actor) {
+        enabled();
+        lock(school);
+        requireAuthority(school, actor);
+        withdrawChange(school, actor, "WITHDRAWN");
+    }
+
+    private void withdrawChange(long school, Long actor, String outcome) {
+        if (sql.sql("""
+                UPDATE subscription_runtime.method_change SET cancel_requested_at=clock_timestamp(),reconcile_at=clock_timestamp(),
+                    outcome=:outcome
+                WHERE institution_id=:school AND closed_at IS NULL AND cancel_requested_at IS NULL
+                """).param("school", school).param("outcome", outcome).update() != 0) {
+            audit(school, actor, null, "METHOD_CHANGE_" + outcome, null);
+        }
+    }
+
+    @Transactional
+    boolean claimChange(Contract change) {
+        lock(change.institutionId());
+        if (authority(change.institutionId(), change.actorId()) == null) return false;
+        return sql.sql("""
+                UPDATE subscription_runtime.method_change SET sent_at=clock_timestamp(),reconcile_at=clock_timestamp()+interval '30 seconds'
+                WHERE ref=:ref AND sent_at IS NULL AND cancel_requested_at IS NULL AND closed_at IS NULL
+                """).param("ref", change.ref()).update() == 1;
+    }
+
+    /** Vence un cambio pendiente si el próximo cobro se acerca o si el pagador no lo completó en 2 días. */
+    @Transactional
+    void expireChange(Contract change) {
+        lock(change.institutionId());
+        sql.sql("""
+                UPDATE subscription_runtime.method_change SET cancel_requested_at=clock_timestamp(),reconcile_at=clock_timestamp(),
+                    outcome='EXPIRED'
+                WHERE ref=:ref AND closed_at IS NULL AND cancel_requested_at IS NULL AND provider_status='pending'
+                  AND (created_at<clock_timestamp()-interval '2 days'
+                    OR first_charge_at<clock_timestamp()+make_interval(hours=>:margin))
+                """).param("ref", change.ref()).param("margin", (int) CHANGE_ACTIVATION_MARGIN.toHours()).update();
+    }
+
+    @Transactional
+    void closeUnsentChange(Contract change) {
+        lock(change.institutionId());
+        sql.sql("""
+                UPDATE subscription_runtime.method_change SET closed_at=clock_timestamp()
+                WHERE ref=:ref AND sent_at IS NULL AND closed_at IS NULL AND cancel_requested_at IS NOT NULL
+                """).param("ref", change.ref()).update();
+    }
+
+    /**
+     * Observa la autorización nueva. Cuando queda autorizada y respeta la fecha, en una sola transacción: el contrato
+     * anterior pasa a cancelación (la reconciliación la confirma en Mercado Pago) y la autorización nueva se convierte
+     * en el contrato abierto. Si el contrato anterior ya no está autorizado, cambió su próximo cobro o queda poco margen,
+     * la autorización nueva se cancela: nunca hay dos cobros para el mismo ciclo ni un ciclo sin cobertura.
+     */
+    @Transactional
+    String observeChange(Contract change, String id, String status, OffsetDateTime version, String checkout,
+                         OffsetDateTime next, Long payer, boolean respected) {
+        lock(change.institutionId());
+        int updated = sql.sql("""
+                UPDATE subscription_runtime.method_change SET provider_id=:id,provider_status=:status,provider_modified=:version,
+                    provider_payer=coalesce(provider_payer,CAST(:payer AS bigint)),checkout_url=:checkout,next_charge=:next,
+                    closed_at=CASE WHEN :status='cancelled' THEN coalesce(closed_at,clock_timestamp()) ELSE closed_at END,
+                    outcome=CASE WHEN :status='cancelled' THEN coalesce(outcome,'WITHDRAWN') ELSE outcome END
+                WHERE ref=:ref AND closed_at IS NULL AND (provider_id IS NULL OR provider_id=:id)
+                  AND (provider_modified IS NULL OR provider_modified<:version OR
+                      (provider_modified=:version AND :status='cancelled' AND provider_status<>'cancelled'))
+                """).param("ref", change.ref()).param("id", id).param("status", status).param("version", version)
+                .param("payer", payer, java.sql.Types.BIGINT).param("checkout", checkout)
+                .param("next", next, java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
+        var current = change(change.ref());
+        if (updated == 0 || current.closedAt() != null || current.cancelAt() != null || !"authorized".equals(status)) {
+            if (updated != 0 && !respected) withdrawChange(change.institutionId(), null, "REJECTED");
+            return status;
+        }
+        if (!respected) {
+            withdrawChange(change.institutionId(), null, "REJECTED");
+            return status;
+        }
+        boolean replaceable = sql.sql("""
+                SELECT EXISTS (SELECT 1 FROM subscription_runtime.contract c WHERE c.ref=:old AND c.closed_at IS NULL
+                    AND c.cancel_requested_at IS NULL AND c.provider_status='authorized' AND c.next_charge=:first
+                    AND c.next_charge>clock_timestamp()+make_interval(hours=>:margin))
+                """).param("old", change.replaces()).param("first", change.firstChargeAt())
+                .param("margin", (int) CHANGE_ACTIVATION_MARGIN.toHours()).query(Boolean.class).single();
+        if (!replaceable) {
+            withdrawChange(change.institutionId(), null, "SUPERSEDED");
+            return status;
+        }
+        sql.sql("""
+                UPDATE subscription_runtime.contract SET cancel_requested_at=clock_timestamp(),closed_at=clock_timestamp(),
+                    reconcile_at=clock_timestamp()
+                WHERE ref=:old
+                """).param("old", change.replaces()).update();
+        sql.sql("""
+                UPDATE subscription_runtime.method_change SET closed_at=clock_timestamp(),outcome='ACTIVATED' WHERE ref=:ref
+                """).param("ref", change.ref()).update();
+        sql.sql("""
+                INSERT INTO subscription_runtime.contract(ref,institution_id,plan_version,actor_id,authority_id,provider_mode,
+                    provider_id,provider_status,provider_modified,provider_payer,next_charge,sent_at,first_charge_at,replaces,
+                    reconcile_at)
+                SELECT ref,institution_id,plan_version,actor_id,authority_id,provider_mode,provider_id,provider_status,
+                    provider_modified,provider_payer,next_charge,sent_at,first_charge_at,contract_ref,clock_timestamp()+interval '1 day'
+                FROM subscription_runtime.method_change WHERE ref=:ref
+                """).param("ref", change.ref()).update();
+        audit(change.institutionId(), null, change.replaces(), "RENEWAL_REPLACED", null);
+        audit(change.institutionId(), null, change.ref(), "METHOD_CHANGED", null);
+        return status;
+    }
+
+    List<Contract> dueChanges() {
+        return sql.sql("""
+                WITH due AS (SELECT ref FROM subscription_runtime.method_change
+                    WHERE closed_at IS NULL AND provider_mode=:mode AND reconcile_at<=clock_timestamp()
+                      AND (sent_at IS NOT NULL OR cancel_requested_at IS NOT NULL)
+                    ORDER BY reconcile_at LIMIT 1 FOR UPDATE SKIP LOCKED),
+                claimed AS (UPDATE subscription_runtime.method_change m SET attempts=m.attempts+1,
+                    reconcile_at=clock_timestamp()+interval '8 minutes' FROM due WHERE m.ref=due.ref RETURNING m.*)
+                """ + CHANGE.replace("subscription_runtime.method_change m", "claimed m"))
+                .param("mode", settings.mode().name()).query(SubscriptionLedger::change).list();
+    }
+
+    void changeResult(Contract change, boolean done) {
+        sql.sql("""
+                UPDATE subscription_runtime.method_change SET attempts=CASE WHEN :done THEN 0 ELSE attempts END,
+                    reconcile_at=clock_timestamp()+make_interval(mins=>CASE WHEN :done THEN 30 ELSE
+                        least(720,1<<least(attempts,10)) END)
+                WHERE ref=:ref AND attempts=:attempts
+                  AND cancel_requested_at IS NOT DISTINCT FROM CAST(:claimedCancellation AS timestamptz)
+                """).param("ref", change.ref()).param("done", done).param("attempts", change.attempts())
+                .param("claimedCancellation", change.cancelAt(), java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
     }
 }
