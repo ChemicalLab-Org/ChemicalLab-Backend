@@ -74,7 +74,7 @@ class SubscriptionController {
                                                          @PathVariable long school, @RequestBody Map<String,Object> command) {
         ledger.paymentsEnabled();
         if (command.size() != 1 || !Boolean.TRUE.equals(command.get("confirmed"))) {
-            throw error(HttpStatus.BAD_REQUEST, "Confirme la autorización para abrir el checkout de prueba.");
+            throw error(HttpStatus.BAD_REQUEST, "Confirme la autorización para abrir el checkout de Mercado Pago.");
         }
         workflow.checkout(school, actor.userId());
         return fresh(ledger.overview(school, actor.userId()));
@@ -150,12 +150,17 @@ class SubscriptionController {
                 || !(body.get("data") instanceof Map<?,?> data)
                 || !id.equalsIgnoreCase(Objects.toString(data.get("id"), ""))
                 || !Long.toString(settings.sellerId()).equals(Objects.toString(body.get("user_id"), ""))
-                || !Boolean.FALSE.equals(body.get("live_mode"))) {
+                || !liveModeMatches(body.get("live_mode"), settings.live())) {
             throw error(HttpStatus.UNAUTHORIZED, "Notificación sin autenticar.");
         }
         String type = Objects.toString(body.get("type"), "");
         if (SubscriptionWorkflow.TOPICS.contains(type)) ledger.notice(type, id.toLowerCase(Locale.ROOT), request);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).build();
+    }
+
+    /** LIVE acepta solo live_mode=true y los modos de prueba solo live_mode=false: nunca se mezclan. */
+    static boolean liveModeMatches(Object value, boolean live) {
+        return value instanceof Boolean flag && flag == live;
     }
 
     static boolean validSignature(String id, String request, String signature, String secret, Instant now) {

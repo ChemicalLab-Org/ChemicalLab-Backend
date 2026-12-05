@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.morales.chemicallab.subscription.SubscriptionLedger.Contract;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -33,19 +35,37 @@ class SubscriptionWorkflow {
         this.provider = provider;
     }
 
+    /**
+     * Cobros reales: la cuenta vendedora no puede ser de prueba. Si se comprueba lo contrario, el arranque falla;
+     * si Mercado Pago no responde, la comprobación se repite antes de cada alta o cancelación.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    void verifyLiveSeller() {
+        if (!settings.live() || !settings.paymentsEnabled()) return;
+        boolean matches;
+        try {
+            matches = provider.sellerMatches(provider.me());
+        } catch (Unverified ex) {
+            LOG.warn("Live seller verification deferred: Mercado Pago did not answer");
+            return;
+        }
+        if (!matches) throw new IllegalStateException("The configured seller is not a live Mercado Pago Peru account");
+    }
+
     void checkout(long school, long actor) {
+        String payerEmail = ledger.payerEmail(actor);
         var contract = ledger.reserve(school, actor);
         if (contract.sentAt() != null || contract.cancelAt() != null) return;
         try {
-            provider.verifyTestSeller();
+            provider.verifySeller();
         } catch (Unverified ex) {
-            ledger.audit(school, actor, contract.ref(), "TEST_SELLER_UNVERIFIED", null);
+            ledger.audit(school, actor, contract.ref(), "SELLER_UNVERIFIED", null);
             return;
         }
         if (!ledger.claimCreation(contract)) return;
         try {
             var created = provider.create(contract.ref(), contract.institutionId(), contract.plan().name(), contract.plan().monthlyAmount(),
-                    contract.plan().currency(), contract.firstChargeAt());
+                    contract.plan().currency(), contract.firstChargeAt(), payerEmail);
             String id = checkedId(created.path("id").asText());
             observeContract(contract, provider.subscription(id), id);
         } catch (Unverified ex) {
@@ -162,7 +182,7 @@ class SubscriptionWorkflow {
         require(contract.ref().toString().equals(node.path("external_reference").asText())
                 && node.path("collector_id").asLong() == settings.sellerId()
                 && node.path("application_id").asLong() == settings.applicationId()
-                && !node.path("live_mode").asBoolean(false)
+                && (!node.hasNonNull("live_mode") || node.path("live_mode").asBoolean() == settings.live())
                 && RECURRENCE.contains(status)
                 && (expectedPayer(contract, payer) || payer == 0 && ("pending".equals(status) || "cancelled".equals(status)))
                 && recurring.path("frequency").asInt() == 1 && "months".equals(recurring.path("frequency_type").asText())
@@ -193,7 +213,7 @@ class SubscriptionWorkflow {
     private boolean expectedPayer(Contract contract, long payer) {
         if (payer <= 0) return false;
         if (contract.payer() != null && contract.payer() != payer) return false;
-        return payer == settings.buyerId();
+        return settings.live() || payer == settings.buyerId();
     }
 
     /**
@@ -240,7 +260,7 @@ class SubscriptionWorkflow {
             require(paymentId.equals(payment.path("id").asText())
                     && payment.path("collector_id").asLong() == settings.sellerId()
                     && contract.payer() != null && payment.path("payer").path("id").asLong() == contract.payer()
-                    && payment.path("live_mode").isBoolean() && !payment.path("live_mode").asBoolean()
+                    && payment.path("live_mode").isBoolean() && payment.path("live_mode").asBoolean() == settings.live()
                     && contract.plan().currency().equals(payment.path("currency_id").asText())
                     && amount(payment, "transaction_amount", contract.plan().monthlyAmount())
                     && (!payment.hasNonNull("external_reference")

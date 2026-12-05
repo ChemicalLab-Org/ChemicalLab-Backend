@@ -35,21 +35,30 @@ class MercadoPagoSubscriptions {
         this.json = json;
     }
 
-    void verifyTestSeller() {
+    /** Antes de crear o cancelar: la cuenta vendedora es la configurada, de Perú y del entorno correcto. */
+    void verifySeller() {
         if (settings.mode() == SubscriptionSettings.Mode.LOCAL_TEST) return;
-        JsonNode user = get("/users/me");
-        require(user.path("id").asLong() == settings.sellerId() && "MPE".equals(user.path("site_id").asText())
-                && StreamSupport.stream(user.path("tags").spliterator(), false).anyMatch(tag -> "test_user".equals(tag.asText())));
+        require(sellerMatches(get("/users/me")));
     }
 
+    /** En pruebas, el vendedor debe ser una cuenta de prueba (tag test_user); en LIVE, nunca. */
+    boolean sellerMatches(JsonNode user) {
+        boolean testUser = StreamSupport.stream(user.path("tags").spliterator(), false)
+                .anyMatch(tag -> "test_user".equals(tag.asText()));
+        return user.path("id").asLong() == settings.sellerId() && "MPE".equals(user.path("site_id").asText())
+                && testUser != settings.live();
+    }
+
+    JsonNode me() { return get("/users/me"); }
+
     JsonNode create(UUID reference, long institutionId, String name, BigDecimal amount, String currency,
-                    OffsetDateTime firstCharge) {
+                    OffsetDateTime firstCharge, String payerEmail) {
         var recurring = new java.util.LinkedHashMap<String, Object>(Map.of(
                 "frequency", 1, "frequency_type", "months", "transaction_amount", amount, "currency_id", currency));
         // Pago preparado en la prueba: el primer cobro se solicita para el fin de la prueba, nunca antes.
         if (firstCharge != null) recurring.put("start_date", startDate(firstCharge));
         return send("POST", "/preapproval", Map.of("status", "pending", "reason", reason(name, reference),
-                "external_reference", reference.toString(), "payer_email", settings.buyerEmail(),
+                "external_reference", reference.toString(), "payer_email", payerEmail,
                 "back_url", settings.returnUrl(institutionId), "auto_recurring", recurring));
     }
 
@@ -74,7 +83,7 @@ class MercadoPagoSubscriptions {
     }
 
     void cancel(String id) {
-        verifyTestSeller();
+        verifySeller();
         send("PUT", "/preapproval/" + checkedId(id), Map.of("status", "canceled"));
     }
 
@@ -90,7 +99,7 @@ class MercadoPagoSubscriptions {
         try {
             var request = HttpRequest.newBuilder(settings.api().resolve(path)).timeout(Duration.ofSeconds(8))
                     .header("Accept", "application/json");
-            if (settings.mode() == SubscriptionSettings.Mode.MERCADO_PAGO_TEST) {
+            if (settings.mode() != SubscriptionSettings.Mode.LOCAL_TEST) {
                 request.header("Authorization", "Bearer " + settings.token());
             }
             if (body == null) request.GET();

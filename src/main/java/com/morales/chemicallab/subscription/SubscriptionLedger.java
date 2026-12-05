@@ -465,6 +465,17 @@ public class SubscriptionLedger implements InitializingBean {
 
     public boolean allowsPayments() { return settings.paymentsEnabled(); }
 
+    /** En LIVE, el pagador es el correo de la cuenta del administrador que contrata (Mercado Pago lo exige). */
+    String payerEmail(long actor) {
+        if (!settings.live()) return settings.buyerEmail();
+        String email = sql.sql("SELECT coalesce(email,'') FROM public.user_accounts WHERE id=:actor AND active")
+                .param("actor", actor).query(String.class).optional().orElse("");
+        if (!email.matches("[^\\s@]{1,64}@[^\\s@]{1,190}\\.[^\\s@]{2,63}")) {
+            throw error(HttpStatus.CONFLICT, "Registra un correo electrónico válido en tu cuenta antes de preparar el pago.");
+        }
+        return email;
+    }
+
     public boolean blocked(long school) {
         if (!settings.enabled()) return false;
         return sql.sql("""

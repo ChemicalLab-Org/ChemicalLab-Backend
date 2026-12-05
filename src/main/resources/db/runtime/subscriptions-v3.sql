@@ -34,4 +34,10 @@ BEGIN
 END $$;
 CREATE TRIGGER subscription_first_charge_guard BEFORE INSERT OR UPDATE ON subscription_runtime.contract
   FOR EACH ROW EXECUTE FUNCTION subscription_runtime.first_charge_guard();
+
+-- 2. Modo LIVE (apagado por defecto; la API exige además app.subscriptions.live-confirmed=true).
+-- Se amplía el CHECK existente: las filas de prueba siguen siendo válidas y los modos nunca se mezclan por consulta.
+ALTER TABLE subscription_runtime.contract DROP CONSTRAINT contract_provider_mode_check,
+  ADD CONSTRAINT contract_provider_mode_check
+    CHECK (provider_mode IN ('LOCAL_TEST','MERCADO_PAGO_TEST','MERCADO_PAGO_LIVE'));
 COMMIT;
