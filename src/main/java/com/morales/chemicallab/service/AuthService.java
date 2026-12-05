@@ -41,6 +41,7 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final AccountSessionService sessions;
     private final AuditLogService auditLogService;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     @Transactional
     public PasswordChangeResponse changeTemporaryPassword(ChangePasswordRequest request) {
@@ -169,17 +170,42 @@ public class AuthService {
     public void logout(boolean all) { sessions.logout(all); }
 
     private ProfileNames resolveProfileNames(UserAccount user) {
+        ProfileNames names = ProfileNames.EMPTY;
         if (user.getRole() == Role.DOCENTE) {
-            return teacherProfileRepository.findByUser(user)
+            names = teacherProfileRepository.findByUser(user)
+                    .map(profile -> new ProfileNames(profile.getNames(), profile.getLastNames()))
+                    .orElse(ProfileNames.EMPTY);
+        } else if (user.getRole() == Role.ESTUDIANTE) {
+            names = studentProfileRepository.findByUser_Id(user.getId())
                     .map(profile -> new ProfileNames(profile.getNames(), profile.getLastNames()))
                     .orElse(ProfileNames.EMPTY);
         }
-        if (user.getRole() == Role.ESTUDIANTE) {
-            return studentProfileRepository.findByUser_Id(user.getId())
-                    .map(profile -> new ProfileNames(profile.getNames(), profile.getLastNames()))
-                    .orElse(ProfileNames.EMPTY);
-        }
-        return ProfileNames.EMPTY;
+        return names.names() == null ? institutionalNames(user) : names;
+    }
+
+    /**
+     * Las cuentas institucionales no tienen perfil propio: su nombre se registra por colegio en
+     * administration_runtime.member_names. Se usa el de la membresia mas reciente que tenga nombre.
+     */
+    private ProfileNames institutionalNames(UserAccount user) {
+        try { return memberName(user); }
+        catch (org.springframework.dao.DataAccessException ex) { return ProfileNames.EMPTY; }
+    }
+
+    private ProfileNames memberName(UserAccount user) {
+        Boolean installed = jdbc.queryForObject("""
+                select to_regclass('administration_runtime.member_names') is not null
+                   and to_regclass('evaluation_runtime.memberships') is not null""", Boolean.class);
+        if (!Boolean.TRUE.equals(installed)) return ProfileNames.EMPTY;
+        return jdbc.query("""
+                select trim(n.display_name) from evaluation_runtime.memberships m
+                join administration_runtime.member_names n on n.membership_id=m.id and n.institution_id=m.institution_id
+                where m.account_id=? and nullif(trim(n.display_name),'') is not null
+                order by m.id desc limit 1""", (rs, row) -> rs.getString(1), user.getId())
+            .stream().findFirst().map(name -> {
+                String[] parts = name.split("\s+", 2);
+                return new ProfileNames(parts[0], parts.length > 1 ? parts[1] : null);
+            }).orElse(ProfileNames.EMPTY);
     }
 
     private record ProfileNames(String names, String lastNames) {
