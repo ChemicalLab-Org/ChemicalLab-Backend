@@ -12,7 +12,7 @@ public final class InstitutionalContent {
                          boolean student, boolean teacher, boolean canCreate) {}
     public record Row(long contentId, long revisionId, int number, long version, String status, String title,
                       String category, boolean canEdit, boolean canPublish, boolean canAssign, boolean assigned,
-                      boolean archived, boolean canArchive) {}
+                      boolean archived, boolean canArchive, boolean inClass) {}
     /** Entrega de la sección tal como la administra el docente. */
     public record ClassDelivery(long deliveryId, long contentId, long revisionId, int number, String title, String category,
                                 java.time.Instant assignedAt, long recipients, boolean withdrawn, boolean archived,

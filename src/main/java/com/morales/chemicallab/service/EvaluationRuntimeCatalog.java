@@ -206,7 +206,9 @@ public class EvaluationRuntimeCatalog {
                     %s archived,
                     not exists(select 1 from evaluation_runtime.revisions next
                         where next.resource_id=s.id and next.revision_number>v.revision_number) latest,
-                    owner.author and owner.origin or 'PUBLISH'=any(g.faculties) manage
+                    owner.author and owner.origin or 'PUBLISH'=any(g.faculties) manage,
+                    s.origin_class_id=? or exists(select 1 from evaluation_runtime.deliveries c
+                        where c.resource_id=s.id and c.class_id=?) in_class
                   from evaluation_runtime.revisions v join evaluation_runtime.resources s on s.id=v.resource_id
                   cross join lateral (select ? and s.author_membership_id=? and s.author_account_id=? author,
                     s.origin_class_id=? origin) owner
@@ -217,13 +219,13 @@ public class EvaluationRuntimeCatalog {
                 )
                 select id,resource_id,version,revision_number,status,title,edit and not archived,publish and not archived,
                   assign and not assigned and not closed and not archived,successor and not archived,archived,
-                  latest and manage and not archived
+                  latest and manage and not archived,in_class
                 from selected where (not archived and (edit or publish or assign or successor)) or (archived and latest and manage)
                 order by id limit ?
                 """.formatted(runtime.closed("s.id",null)),(rs,n)->new RevisionRow(rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getInt(4),rs.getString(5),
                 rs.getString(6),rs.getBoolean(7),rs.getBoolean(8),rs.getBoolean(9),rs.getBoolean(10),rs.getBoolean(11),
-                rs.getBoolean(12)),rights.teacher(),clazz,rights.teacher(),rights.membership(),actor.userId(),
-                clazz,rights.membership(),institution,after,limit+1),limit,RevisionRow::revisionId);
+                rs.getBoolean(12),rs.getBoolean(13)),rights.teacher(),clazz,clazz,clazz,rights.teacher(),rights.membership(),
+                actor.userId(),clazz,rights.membership(),institution,after,limit+1),limit,RevisionRow::revisionId);
         });
     }
 }

@@ -36,7 +36,14 @@ public class InstitutionalEvaluationCatalog {
                                 BigDecimal highest, BigDecimal lowest, long approved, long failed) {}
     public record RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
                               String title, boolean canEdit, boolean canPublish, boolean canAssign,
-                              boolean canCreateSuccessor, boolean archived, boolean canArchive) {
+                              boolean canCreateSuccessor, boolean archived, boolean canArchive, boolean inClass) {
+        /** Fila sin dato de sección: se considera de la sección consultada (camino LEGACY). */
+        public RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
+                           String title, boolean canEdit, boolean canPublish, boolean canAssign,
+                           boolean canCreateSuccessor, boolean archived, boolean canArchive) {
+            this(revisionId, evaluationId, version, revisionNumber, status, title, canEdit, canPublish, canAssign,
+                canCreateSuccessor, archived, canArchive, true);
+        }
         public RevisionRow(long revisionId, long evaluationId, long version, int revisionNumber, String status,
                            String title, boolean canEdit, boolean canPublish, boolean canAssign) {
             this(revisionId, evaluationId, version, revisionNumber, status, title, canEdit, canPublish, canAssign, false);
