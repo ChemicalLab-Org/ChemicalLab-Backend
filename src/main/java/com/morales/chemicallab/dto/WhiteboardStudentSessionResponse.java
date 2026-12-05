@@ -1,5 +1,7 @@
 package com.morales.chemicallab.dto;
 
+import lombok.With;
+
 import com.morales.chemicallab.entity.WhiteboardSessionStatus;
 
 import java.time.LocalDateTime;
@@ -14,7 +16,7 @@ public record WhiteboardStudentSessionResponse(
         Long id,
         String name,
         String description,
-        String teacherName,
+        @With String teacherName,
         String grade,
         String section,
         WhiteboardSessionStatus status,
