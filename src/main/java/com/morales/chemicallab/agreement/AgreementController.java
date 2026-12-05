@@ -76,8 +76,9 @@ public class AgreementController {
 
     @GetMapping("/review/families/{institution}")
     public ResponseEntity<List<AgreementReviews.FamilyMember>> familyMembers(@AuthenticationPrincipal SessionPrincipal actor,
-            @PathVariable long institution, @RequestParam(defaultValue="0") long after) {
-        return fresh(reviews.familyMembers(actor.userId(),institution,after));
+            @PathVariable long institution, @RequestParam(defaultValue="0") long after,
+            @RequestParam(defaultValue="false") boolean existingCases) {
+        return fresh(reviews.familyMembers(actor.userId(), institution, after, existingCases));
     }
 
     @PostMapping("/review/families/{institution}/{membership}")

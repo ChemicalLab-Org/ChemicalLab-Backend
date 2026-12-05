@@ -60,10 +60,10 @@ public class InstitutionalAdministrationController {
         return fresh(admin.createSchoolStudent(actor,institution,command));
     }
 
-    @PostMapping(INSTITUTION + "/delegates/{role}")
-    public ResponseEntity<AccountReceipt> delegate(@AuthenticationPrincipal SessionPrincipal actor,
-            @PathVariable long institution,@PathVariable MemberRole role,@Valid @RequestBody AccountCommand command) {
-        return fresh(admin.createDelegate(actor,institution,role,command));
+    @PostMapping(INSTITUTION + "/deliveries/{creation}/temporary-password")
+    public ResponseEntity<AccountReceipt> recoverSchoolDelivery(@AuthenticationPrincipal SessionPrincipal actor,
+            @PathVariable long institution, @PathVariable UUID creation, @Valid @RequestBody AccountCommand command) {
+        return fresh(admin.recoverSchoolDelivery(actor, institution, creation, command));
     }
 
     @PostMapping(INSTITUTION + "/members/{member}/temporary-password")
@@ -134,6 +134,31 @@ public class InstitutionalAdministrationController {
             @PathVariable Section section, @RequestParam(defaultValue = "EVALUATIONS") Library library,
             @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "20") int limit) {
         return fresh(supervision.list(actor, institution, section, library, after, limit));
+    }
+
+    @GetMapping(INSTITUTION + "/eligible-members")
+    public ResponseEntity<Page> eligibleMembers(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution,
+            @RequestParam String role, @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "20") int limit) {
+        return fresh(supervision.eligibleMembers(actor, institution, role, after, limit));
+    }
+
+    @GetMapping(INSTITUTION + "/school-status")
+    public ResponseEntity<SchoolStatus> schoolStatus(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution) {
+        return fresh(admin.schoolStatus(actor, institution));
+    }
+
+    @GetMapping(INSTITUTION + "/users")
+    public ResponseEntity<Page> users(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution,
+            @RequestParam(defaultValue = "") String role, @RequestParam(defaultValue = "false") boolean mine,
+            @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "20") int limit) {
+        return fresh(supervision.users(actor, institution, role, mine, after, limit));
+    }
+
+    @PatchMapping(INSTITUTION + "/members/{member}")
+    public ResponseEntity<Void> rename(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institution,
+            @PathVariable long member, @RequestBody Rename request) {
+        admin.rename(actor, institution, member, request);
+        return ResponseEntity.noContent().build();
     }
 
     @GetMapping(INSTITUTION + "/summary")

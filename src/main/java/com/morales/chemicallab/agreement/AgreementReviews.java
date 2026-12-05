@@ -61,21 +61,27 @@ public class AgreementReviews {
         return new Permissions(isPlatform(actor), schools);
     }
 
-    public record FamilyMember(long id, String name) {}
+    public record FamilyMember(long id, String name, String caseStatus) {}
 
-    public List<FamilyMember> familyMembers(long actor, long institution, long after) {
-        requireReviewer(actor,institution,false);
+    public List<FamilyMember> familyMembers(long actor, long institution, long after, boolean existingCases) {
+        requireReviewer(actor, institution, existingCases);
         if (after<0) throw failure(HttpStatus.BAD_REQUEST,"Página inválida.");
         return sql.sql("""
-            SELECT m.id,coalesce(n.display_name,u.username) name
-            FROM agreement_runtime.active_memberships m JOIN user_accounts u ON u.id=m.account_id AND u.active
+            SELECT m.id, coalesce(n.display_name,u.username) name,
+              CASE WHEN c.result='VERIFIED' AND c.valid_until<=statement_timestamp() THEN 'EXPIRED' ELSE c.result END case_status
+            FROM evaluation_runtime.memberships m JOIN user_accounts u ON u.id=m.account_id
             LEFT JOIN administration_runtime.member_names n ON n.membership_id=m.id
-            WHERE m.institution_id=:school AND m.id>:after AND EXISTS (
-              SELECT 1 FROM evaluation_runtime.roles r WHERE r.membership_id=m.id AND r.role='ESTUDIANTE'
-              AND r.revoked_at IS NULL AND r.valid_from<=statement_timestamp()
-              AND (r.valid_until IS NULL OR r.valid_until>statement_timestamp()))
+            LEFT JOIN agreement_runtime.current_family_cases c ON c.membership_id=m.id AND c.institution_id=m.institution_id
+              AND c.purpose='ACADEMIC_PARTICIPATION'
+            WHERE m.institution_id=:school AND m.id>:after AND (
+              (:existing AND c.id IS NOT NULL) OR (NOT :existing AND u.active AND EXISTS (
+                SELECT 1 FROM agreement_runtime.active_memberships a
+                JOIN evaluation_runtime.roles r ON r.membership_id=a.id AND r.institution_id=a.institution_id
+                WHERE a.id=m.id AND r.role='ESTUDIANTE' AND r.revoked_at IS NULL AND r.valid_from<=statement_timestamp()
+                AND (r.valid_until IS NULL OR r.valid_until>statement_timestamp()))))
             ORDER BY m.id LIMIT 21
-            """).param("school",institution).param("after",after).query(FamilyMember.class).list();
+            """).param("school", institution).param("after", after).param("existing", existingCases)
+                .query(FamilyMember.class).list();
     }
 
     public List<FamilyStatus> familyStatus(long actor) {
@@ -124,8 +130,8 @@ public class AgreementReviews {
 
     @Transactional
     public Review family(long actor, long institution, long membership, FamilyInput input) {
-        if (agreements.enabled()) lockInstitution(institution);
-        requireReviewer(actor, institution, false);
+        requireReviewer(actor, institution, true);
+        lockInstitution(institution);
         validate(input.result(), input.evidenceReference(), input.validUntil(), input.requestId(), false);
         long subject = sql.sql("""
                 SELECT account_id FROM evaluation_runtime.memberships WHERE id = :id AND institution_id = :institution FOR UPDATE
@@ -135,9 +141,11 @@ public class AgreementReviews {
         if ((input.result() == FamilyResult.VERIFIED) != (input.basis() != null)) {
             throw failure(HttpStatus.BAD_REQUEST, "Indica de quién procede la autorización verificada.");
         }
-        if (input.result() == FamilyResult.NOT_REQUIRED && !isPlatform(actor)) {
-            throw failure(HttpStatus.FORBIDDEN, "ChemicalLab debe revisar el cambio de fundamento informado por el colegio.");
-        }
+        boolean existing = sql.sql("""
+                SELECT EXISTS (SELECT 1 FROM agreement_runtime.current_family_cases
+                    WHERE institution_id=:school AND membership_id=:member AND purpose='ACADEMIC_PARTICIPATION')
+                """).param("school", institution).param("member", membership).query(Boolean.class).single();
+        if (!existing) throw failure(HttpStatus.CONFLICT, "El alumno no tiene un caso de autorización registrado.");
         var basis = input.basis() == null ? null : input.basis().name();
         if (recorded("family_cases", "recorded_by", actor, input.requestId())) {
             return replay(FAMILY_HISTORY, institution, membership, "recorded_by", actor,
