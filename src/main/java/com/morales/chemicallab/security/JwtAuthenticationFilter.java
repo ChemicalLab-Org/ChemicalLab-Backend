@@ -71,7 +71,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                         return;
                     }
                     if (institution != null && path.contains("/classes/") && agreements.academicHold(principal.userId(), institution)) {
-                        reject(response, 403, "ACADEMIC_AUTHORIZATION_REQUIRED", "La participación académica está pendiente en este colegio.", institution);
+                        reject(response, 403, "ACADEMIC_AUTHORIZATION_REQUIRED",
+                                "Consulta con la administración de tu colegio para que solicite a soporte una revisión de tu participación académica.", institution);
                         return;
                     }
                 } catch (DataAccessException ex) {

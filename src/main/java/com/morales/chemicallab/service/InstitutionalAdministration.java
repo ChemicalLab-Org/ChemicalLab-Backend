@@ -68,7 +68,7 @@ public class InstitutionalAdministration {
     public record NewAccount(String username, String displayName) {}
     public record CreatedMember(long membershipId, String username, String temporaryPassword) {}
     public record Page(List<Map<String,Object>> items, Long nextAfter) {}
-    public record NewClass(long periodId, String code, String name) {}
+    public record NewClass(long periodId, String code, Object grade, Object section) {}
     public record NewPeriod(String name, Instant from, Instant until) {}
     public record NewEpisode(long classId, long membershipId, Instant until) {}
     public record NewTeaching(long classId, long membershipId, Instant until, Teaching faculty) {}
@@ -569,13 +569,21 @@ public class InstitutionalAdministration {
 
     public long createClass(SessionPrincipal actor, long institution, NewClass request) {
         return scoped(actor, institution, true, Capability.ACADEMIC, admin -> {
+            if (!(request.grade() instanceof Integer grade) || grade < 1 || grade > 5) {
+                throw invalid("Selecciona un grado de 1.º a 5.º de secundaria.");
+            }
+            String section = request.section() instanceof String input ? input.strip() : "";
+            if (!section.matches("[\\p{L}0-9][\\p{L}\\p{M}0-9 -]{0,19}")) {
+                throw invalid("Usa hasta 20 caracteres para la sección: letras, números, espacios o guiones.");
+            }
+            String name = "Química · " + grade + ".º " + section;
             if (!exists("""
                 select exists(select 1 from evaluation_runtime.periods where id=? and institution_id=?
                     and open and valid_until>statement_timestamp())
                 """, request.periodId(), institution)) throw denied();
             long clazz = id("""
                 insert into evaluation_runtime.classes(institution_id,period_id,code,name) values(?,?,?,?) returning id
-                """, institution, request.periodId(), label(request.code(), 64), label(request.name(), 200));
+                """, institution, request.periodId(), label(request.code(), 64), name);
             evidence(actor, institution, "CLASS_CREATED", "AcademicClass", clazz, null);
             return clazz;
         });
