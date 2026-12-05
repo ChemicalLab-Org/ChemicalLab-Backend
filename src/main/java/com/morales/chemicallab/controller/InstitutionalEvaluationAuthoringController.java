@@ -28,6 +28,12 @@ public class InstitutionalEvaluationAuthoringController {
         return result(authoring.read(actor, new Scope(institutionId, classId, evaluationId, revisionId)));
     }
 
+    @GetMapping(REVISION + "/content")
+    public ResponseEntity<Draft> content(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institutionId,
+            @PathVariable long classId, @PathVariable long evaluationId, @PathVariable long revisionId) {
+        return result(authoring.content(actor, new Scope(institutionId, classId, evaluationId, revisionId)));
+    }
+
     @PutMapping(REVISION)
     public ResponseEntity<Receipt> edit(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institutionId,
             @PathVariable long classId, @PathVariable long evaluationId, @PathVariable long revisionId, @RequestBody byte[] body) {
