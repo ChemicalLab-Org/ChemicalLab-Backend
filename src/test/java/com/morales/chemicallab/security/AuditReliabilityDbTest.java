@@ -83,6 +83,31 @@ class AuditReliabilityDbTest {
         } finally {f.sql().execute("alter table t08_destination_down rename to system_logs");}
         assertThat(f.request("POST","/api/auth/logout",studentToken,"{}").statusCode()).isEqualTo(204);assertActor("SESSION_REVOKED",f.student.getId(),f.student.getId());
     }
+    int attempts(String scope){return f.sql().queryForObject("select coalesce(sum(attempts),0) from authentication_limits where bucket like ?",Integer.class,scope+":%");}
+    @Test void infrastructureFailureDoesNotConsumeLoginOrPasswordChangeBudget() throws Exception {
+        String studentToken=f.login(f.student);
+        f.sql().update("truncate authentication_limits");
+        String loginBody="{\"usernameOrEmail\":\""+f.teacher.getUsername()+"\",\"password\":\""+f.PASSWORD+"\"}";
+        String changeBody="{\"currentPassword\":\""+f.PASSWORD+"\",\"newPassword\":\"SyntheticNewPassword2026\",\"confirmPassword\":\"SyntheticNewPassword2026\"}";
+        f.sql().execute("alter table system_logs rename to t08_destination_down");
+        try {
+            for(int i=0;i<4;i++){
+                assertThat(f.request("POST","/api/auth/login",null,loginBody).statusCode()).isEqualTo(503);
+                assertThat(f.request("PATCH","/api/auth/change-temporary-password",studentToken,changeBody).statusCode()).isEqualTo(503);
+            }
+            // Four failed infrastructure attempts of each kind: none of them reached a validation outcome.
+            assertThat(attempts("identifier")).isZero();assertThat(attempts("login-account")).isZero();assertThat(attempts("change-account")).isZero();
+            assertThat(attempts("origin")).isZero();
+        } finally {f.sql().execute("alter table t08_destination_down rename to system_logs");}
+        // With the destination back, five attempts of each kind remain available (the limit is 5 for passwords, 10 for login).
+        assertThat(f.request("POST","/api/auth/login",null,loginBody).statusCode()).isEqualTo(200);
+        assertThat(attempts("identifier")).isEqualTo(1);assertThat(attempts("login-account")).isEqualTo(1);
+        // A validated outcome still counts: wrong current password is a 400 and consumes the attempt.
+        var wrong=f.request("PATCH","/api/auth/change-temporary-password",studentToken,changeBody.replace("\"currentPassword\":\""+f.PASSWORD,"\"currentPassword\":\"incorrecta-sintetica"));
+        assertThat(wrong.statusCode()).isEqualTo(400);assertThat(attempts("change-account")).isEqualTo(1);
+        var bad=f.request("POST","/api/auth/login",null,"{\"usernameOrEmail\":\"absent-synthetic\",\"password\":\"synthetic-invalid\"}");
+        assertThat(bad.statusCode()).isEqualTo(401);assertThat(attempts("login-missing")).isEqualTo(1);
+    }
     @Test void restStompDenialsAreBoundedAndContainNoPayloadOrClientCorrelation() throws Exception {
         String token=f.login(f.student);var forbidden=f.request("GET","/api/admin/logs",token,null);assertThat(forbidden.statusCode()).isEqualTo(403);
         String correlation=forbidden.headers().firstValue("X-Correlation-ID").orElseThrow();

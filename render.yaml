@@ -7,6 +7,8 @@
 #   DB_POOL_MAX=4, HTTP_MAX_THREADS=24
 # Con una cuota estricta de 0,1 CPU el inicio de sesión supera el plazo de transacción de 3 s: comprobar en Render
 # antes de la primera clase (docs/despliegue-render-neon.md, «Comprobación de CPU»).
+# Si se mide una CPU baja, los plazos de autenticación y auditoría se amplían con variables APP_TIMEOUT_* (por omisión no
+# cambian): DEPLOY.md, «Plazos para entornos lentos». Medido: 0,25 CPU con plazos ampliados o 0,5 CPU son fiables; 0,1 no.
 services:
   - type: web
     name: chemicallab-api

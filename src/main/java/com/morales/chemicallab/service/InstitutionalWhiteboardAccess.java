@@ -30,7 +30,8 @@ public class InstitutionalWhiteboardAccess {
         return rights.membership();
     }
 
-    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW, timeout = 2)
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW,
+            timeoutString = "${app.timeouts.session-revalidate-seconds:2}")
     public void observe(SessionPrincipal actor, Target target, boolean live) {
         var scope = target.scope();
         if (target.section()) {

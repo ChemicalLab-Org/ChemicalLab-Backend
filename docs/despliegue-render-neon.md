@@ -131,7 +131,7 @@ Con una cuota **estricta** de 0,1 CPU, en el contenedor de prueba el inicio de s
 2. Inicia sesión desde tres navegadores distintos casi a la vez y anota si alguno recibe un error.
 3. En **Metrics** de Render, mira la CPU durante esos inicios de sesión.
 
-Si el arranque supera unos 2 minutos o algún inicio de sesión falla, el plan gratuito no basta para una clase. Las alternativas son un plan de Render con al menos 0,5 CPU, que es una decisión de costo del operador, o revisar con su propia evaluación de seguridad la verificación doble Argon2id + BCrypt ([decisiones](decisiones-verdes.md#optimizaciones-identificadas-y-no-aplicadas)). No se deben relajar los parámetros de Argon2id ni el plazo de transacción para que quepan en 0,1 CPU.
+Si el arranque supera unos 2 minutos o algún inicio de sesión falla, el plan gratuito no basta para una clase. Las alternativas son un plan de Render con al menos 0,5 CPU, que es una decisión de costo del operador, o revisar con su propia evaluación de seguridad la verificación doble Argon2id + BCrypt ([decisiones](decisiones-verdes.md#optimizaciones-identificadas-y-no-aplicadas)). No se deben relajar los parámetros de Argon2id. Los plazos de transacción de autenticación y auditoría sí son configurables por variable de entorno (por omisión no cambian); con ellos ampliados, los inicios de sesión dejaron de fallar a 0,25 y 0,1 CPU, pero 0,1 CPU siguió sin ser fiable para una clase completa. Valores y mediciones: [DEPLOY.md, «Plazos para entornos lentos»](../DEPLOY.md#plazos-para-entornos-lentos).
 
 ## Supervisión periódica
 
