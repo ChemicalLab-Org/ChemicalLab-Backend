@@ -135,7 +135,7 @@ Si el arranque supera unos 2 minutos o algún inicio de sesión falla, el plan g
 
 ## Supervisión periódica
 
-`.github/workflows/supervision-verde.yml` ejecuta `tools/supervision-verde.py` los lunes a las 12:30 UTC, o a mano desde **Actions**. Solo se activa si defines la variable de repositorio `CHEMICALLAB_API_ORIGIN`. Registra si el servicio estaba dormido, el tiempo hasta la primera respuesta, cinco latencias en caliente y la estimación SCI vigente. Guarda el resultado como artefacto 90 días. No mantiene nada encendido: hace como máximo seis peticiones y termina.
+`tools/ci/supervision-verde.yml` es la plantilla del workflow. Para activarlo, cópiala a `.github/workflows/supervision-verde.yml` desde una cuenta con permiso para publicar workflows. Ejecuta `tools/supervision-verde.py` los lunes a las 12:30 UTC, o a mano desde **Actions**. Solo se activa si defines la variable de repositorio `CHEMICALLAB_API_ORIGIN`. Registra si el servicio estaba dormido, el tiempo hasta la primera respuesta, cinco latencias en caliente y la estimación SCI vigente. Guarda el resultado como artefacto 90 días. No mantiene nada encendido: hace como máximo seis peticiones y termina.
 
 En el panel de Render, **Metrics** muestra CPU y memoria del servicio, y en Neon, **Monitoring** muestra el uso de cómputo. Ninguno de los dos informa energía ni carbono.
 
