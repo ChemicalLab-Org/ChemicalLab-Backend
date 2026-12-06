@@ -16,18 +16,57 @@ public class AuthenticationLimitStore {
     static final int CAPACITY = 50_000;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
+    private final int statementTimeoutMs;
+    private final int lockTimeoutMs;
 
-    public AuthenticationLimitStore(JdbcTemplate jdbc, PlatformTransactionManager manager) {
+    /** Defaults are the local-database values; slow environments widen them through app.timeouts.auth-limits-*. */
+    @org.springframework.beans.factory.annotation.Autowired
+    public AuthenticationLimitStore(JdbcTemplate jdbc, PlatformTransactionManager manager,
+            @org.springframework.beans.factory.annotation.Value("${app.timeouts.auth-limits-tx-seconds:3}") int transactionSeconds,
+            @org.springframework.beans.factory.annotation.Value("${app.timeouts.auth-limits-statement-ms:1500}") int statementTimeoutMs,
+            @org.springframework.beans.factory.annotation.Value("${app.timeouts.auth-limits-lock-ms:1000}") int lockTimeoutMs) {
         this.jdbc = jdbc;
+        this.statementTimeoutMs = statementTimeoutMs;
+        this.lockTimeoutMs = lockTimeoutMs;
         transaction = new TransactionTemplate(manager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-        transaction.setTimeout(3);
+        transaction.setTimeout(transactionSeconds);
+    }
+
+    public AuthenticationLimitStore(JdbcTemplate jdbc, PlatformTransactionManager manager) {
+        this(jdbc, manager, 3, 1500, 1000);
     }
 
     public void acquire(List<Bucket> buckets) {
         long delay = consume(buckets, false);
         // Throw after commit: failed attempts must not disappear with the caller's rollback.
         if (delay > 0) throw new AuthenticationLimitException(429, delay);
+    }
+
+    /**
+     * Gives back one attempt per bucket after an infrastructure failure (no validation outcome reached the user).
+     * Best effort and bounded by the same short timeouts: if the store is unreachable the attempt stays counted,
+     * which errs on the safe side. Never raises above the original reservation or below zero.
+     */
+    public void refund(java.util.Collection<Bucket> buckets) {
+        if (buckets.isEmpty()) return;
+        try {
+            transaction.executeWithoutResult(status -> {
+                jdbc.execute("SET LOCAL statement_timeout = '" + statementTimeoutMs + "ms'");
+                jdbc.execute("SET LOCAL lock_timeout = '" + lockTimeoutMs + "ms'");
+                jdbc.execute("SELECT pg_advisory_xact_lock(14004001)");
+                long now = jdbc.queryForObject("SELECT floor(extract(epoch from clock_timestamp()) * 1000)::bigint", Long.class);
+                for (Bucket bucket : new java.util.LinkedHashSet<>(buckets)) {
+                    jdbc.update("UPDATE authentication_limits SET attempts = attempts - 1 WHERE bucket = ? AND expires_at > ? AND attempts > 0",
+                            bucket.key(), now);
+                }
+                jdbc.update("DELETE FROM authentication_limits WHERE attempts <= 0 AND bucket = ANY (?)",
+                        (java.sql.PreparedStatement ps) -> ps.setArray(1, ps.getConnection().createArrayOf("varchar",
+                                buckets.stream().map(Bucket::key).distinct().toArray())));
+            });
+        } catch (RuntimeException ex) {
+            LoggerFactory.getLogger(getClass()).warn("Authentication limit refund unavailable ({})", ex.getClass().getSimpleName());
+        }
     }
 
     /** An internal authentication budget must never expose its expiry or saturation. */
@@ -39,8 +78,8 @@ public class AuthenticationLimitStore {
         long delay;
         try {
             delay = transaction.execute(status -> {
-                jdbc.execute("SET LOCAL statement_timeout = '1500ms'");
-                jdbc.execute("SET LOCAL lock_timeout = '1000ms'");
+                jdbc.execute("SET LOCAL statement_timeout = '" + statementTimeoutMs + "ms'");
+                jdbc.execute("SET LOCAL lock_timeout = '" + lockTimeoutMs + "ms'");
                 // One short critical section, never held while hashing or locking an account.
                 jdbc.execute("SELECT pg_advisory_xact_lock(14004001)");
                 long now = jdbc.queryForObject("SELECT floor(extract(epoch from clock_timestamp()) * 1000)::bigint", Long.class);

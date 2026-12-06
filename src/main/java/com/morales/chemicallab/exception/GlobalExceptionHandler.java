@@ -24,6 +24,15 @@ import java.util.NoSuchElementException;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    /** Optional so unit tests may build the advice without a Spring context. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.morales.chemicallab.security.AuthenticationLimits limits;
+
+    /** An infrastructure failure never reached a validation outcome: give back the attempts it consumed. */
+    private void refund(Throwable ex) {
+        if (limits != null) limits.refundInfrastructureFailure(ex);
+    }
+
     @ExceptionHandler(InputRejectedException.class)
     public ResponseEntity<Map<String, Object>> handleInput(InputRejectedException ex) {
         var response = ResponseEntity.status(ex.status());
@@ -51,13 +60,15 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(AuthenticationLimitException.class)
     public ResponseEntity<Map<String, Object>> handleLimit(AuthenticationLimitException ex) {
+        if (ex.status() != 429) refund(ex);
         return ResponseEntity.status(ex.status()).header("Retry-After", Long.toString(ex.retryAfter()))
                 .body(Map.of("status", ex.status(), "code", ex.status() == 429 ? "AUTH_RATE_LIMITED" : "AUTH_LIMITS_UNAVAILABLE",
                         "message", ex.getMessage(), "retryAfterSeconds", ex.retryAfter()));
     }
 
     @ExceptionHandler(com.morales.chemicallab.security.audit.AuditUnavailableException.class)
-    public ResponseEntity<Map<String,Object>> handleAuditUnavailable(){
+    public ResponseEntity<Map<String,Object>> handleAuditUnavailable(com.morales.chemicallab.security.audit.AuditUnavailableException ex){
+        refund(ex);
         return ResponseEntity.status(503).body(Map.of("status",503,"code","AUDIT_UNAVAILABLE","message","No se pudo confirmar la operación. Inténtalo de nuevo."));
     }
 
@@ -170,14 +181,17 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler({org.springframework.dao.DataAccessException.class,org.springframework.transaction.TransactionSystemException.class,org.springframework.transaction.TransactionTimedOutException.class})
     public ResponseEntity<Map<String,Object>> handleStorage(RuntimeException ex) {
-        if(ex instanceof org.springframework.dao.QueryTimeoutException || ex instanceof org.springframework.transaction.TransactionTimedOutException)
+        if(ex instanceof org.springframework.dao.QueryTimeoutException || ex instanceof org.springframework.transaction.TransactionTimedOutException){
+            refund(ex);
             return ResponseEntity.status(503).body(Map.of("status",503,"code","QUERY_TIMEOUT","message","La consulta excedió el tiempo disponible. Reduce el intervalo o los filtros e inténtalo de nuevo."));
+        }
         if (com.morales.chemicallab.security.storage.StorageErrors.sqlState(ex, "PCL01")) {
             return ResponseEntity.status(409).body(Map.of("status", 409, "code", "ACTIVE_USER_QUOTA_EXCEEDED",
                     "message", "Se alcanzó el límite de usuarios activos de la institución."));
         }
         if(com.morales.chemicallab.security.storage.StorageErrors.quota(ex))
             return ResponseEntity.status(409).body(Map.of("status",409,"code","STORAGE_QUOTA_EXCEEDED","message",com.morales.chemicallab.security.storage.StorageErrors.message()));
+        refund(ex);
         return ResponseEntity.status(500).body(Map.of("status",500,"message","No se pudo guardar la operación."));
     }
 
@@ -185,6 +199,7 @@ public class GlobalExceptionHandler {
     public ResponseEntity<?> handleGeneral(Exception ex, HttpServletRequest request) {
         if(com.morales.chemicallab.security.storage.StorageErrors.quota(ex))
             return ResponseEntity.status(409).body(Map.of("status",409,"code","STORAGE_QUOTA_EXCEEDED","message",com.morales.chemicallab.security.storage.StorageErrors.message()));
+        refund(ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(new ErrorResponse(
                 LocalDateTime.now(),
                 HttpStatus.INTERNAL_SERVER_ERROR.value(),
