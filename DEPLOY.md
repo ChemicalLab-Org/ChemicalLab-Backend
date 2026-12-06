@@ -1,6 +1,6 @@
 # Guía de despliegue de ChemicalLab
 
-El despliegue previsto para el piloto usa planes gratuitos:
+El despliegue del piloto usa planes gratuitos (valores medidos en [El despliegue real](#el-despliegue-real-medido-el-6-de-diciembre-de-2026)):
 
 | Pieza | Servicio | Región | Definición |
 | --- | --- | --- | --- |
@@ -9,6 +9,28 @@ El despliegue previsto para el piloto usa planes gratuitos:
 | Frontend (Angular) | Sitio estático gratuito de Render | Global | `render.yaml` y `DEPLOY.md` del repositorio frontend |
 
 **La guía paso a paso está en [docs/despliegue-render-neon.md](docs/despliegue-render-neon.md).** Cubre el orden de arranque, las variables de entorno, la inicialización de la base, el arranque en frío y cómo despertar el servicio antes de clase.
+
+## El despliegue real, medido el 6 de diciembre de 2026
+
+Backend en Render gratuito (Docker, 0,1 CPU y 512 MB, Ohio; rama `develop`, commit `87eead8`) y Neon gratuito (AWS US East 2, Ohio; Postgres 18).
+
+| Indicador | Valor medido |
+| --- | --- |
+| Arranque en frío hasta el primer `/api/health` 200, tres veces con el servicio dormido | **114,4 · 114,5 · 115,4 s** |
+| De ello, arranque de Spring Boot según los registros de Render | 99,5–102,0 s |
+| `/api/health` en caliente, mediana de cada medición (tres lecturas) | 178–200 ms |
+| Neon, de la creación del proyecto a las 05:12 del 6 de diciembre | 6 ciclos de arranque y suspensión; 1,49 CU-h; base de ≈38 MB |
+
+**Despierta el servicio al menos 5 minutos antes de clase**: un acceso con el backend dormido espera casi 2 minutos.
+
+Límites del plan gratuito que conviene tener presentes:
+
+- El backend se suspende tras 15 min sin tráfico y Neon tras 5 min. Mientras el backend está despierto, sus tareas periódicas mantienen la base activa.
+- Render gratuito no admite escalado, SSH, trabajos puntuales ni discos persistentes. En la consulta, **Metrics** solo mostró la red: no se obtuvo CPU ni memoria.
+- La retención del historial de Neon es de 6 horas, que es el alcance de la restauración a un punto en el tiempo. No sustituye las copias de seguridad.
+- 0,1 CPU **no es fiable para una clase** según las mediciones locales de [Plazos para entornos lentos](#plazos-para-entornos-lentos). En Render no se midieron inicios de sesión ni la pizarra.
+
+Son tres mediciones de un mismo día, no una serie periódica. Detalle en [la medición de diciembre](docs/software-verde-medicion-2026-12.md#despliegue-real-en-render-y-neon-6-de-diciembre-de-2026).
 
 ## Resumen del orden de arranque
 
@@ -74,7 +96,7 @@ Ampliar un plazo no relaja ninguna defensa: no cambia Argon2id, ni la verificaci
 | 0,1 | ampliados, 1.ª serie | 25/25 | 5,3 s / 9,2 s | 8,8 s / 14,0 s | 10/10 |
 | 0,1 | ampliados, 2.ª serie | 25/25 | 7,0 s / 12,9 s | 10,3 s / 18,8 s | **0/10**: la pizarra se abrió, pero el trazo del docente no llegó a ningún alumno en 30 s |
 
-Conclusiones: (1) con 0,25 CPU y los plazos por omisión el fallo se reproduce; (2) con los plazos ampliados los inicios de sesión dejan de fallar a 0,25 y a 0,1 CPU; (3) **0,1 CPU no es fiable para una clase**: los inicios de sesión tardan entre 4,7 y 18,8 s y en una de las dos series la entrega en tiempo real falló en todas las rondas (no se determinó la causa); (4) **el mínimo medido que es fiable es 0,25 CPU con los plazos ampliados, y 0,5 CPU con los plazos por omisión**. En 0,1 CPU el arranque en frío tardó 243–255 s.
+Conclusiones: (1) con 0,25 CPU y los plazos por omisión el fallo se reproduce; (2) con los plazos ampliados los inicios de sesión dejan de fallar a 0,25 y a 0,1 CPU; (3) **0,1 CPU no es fiable para una clase**: los inicios de sesión tardan entre 4,7 y 18,8 s y en una de las dos series la entrega en tiempo real falló en todas las rondas (no se determinó la causa); (4) **el mínimo medido que es fiable es 0,25 CPU con los plazos ampliados, y 0,5 CPU con los plazos por omisión**. En 0,1 CPU el arranque en frío del contenedor local tardó 243–255 s; en Render real se midieron 114–115 s.
 
 **No se midió:** Neon real (latencia de red, reanudación del cómputo suspendido), el reparto real de CPU de Render (no documenta si admite ráfagas), tamaños de clase mayores que 3 inicios simultáneos con esta herramienta, ni la suite completa del backend.
 
