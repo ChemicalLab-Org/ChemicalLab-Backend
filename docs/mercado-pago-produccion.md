@@ -40,12 +40,31 @@ Para **producción** (`MERCADO_PAGO_LIVE`):
 | `APP_SUBSCRIPTIONS_TOKEN` | Access Token de **producción** (secreto) |
 | `APP_SUBSCRIPTIONS_WEBHOOK_SECRET` | Clave secreta de webhooks (secreto, 16+ caracteres) |
 | `APP_SUBSCRIPTIONS_SELLER_ID` | User ID de la cuenta vendedora real |
-| `APP_SUBSCRIPTIONS_APPLICATION_ID` | ID de la aplicación |
+| `APP_SUBSCRIPTIONS_APPLICATION_ID` | N.º de la aplicación **en producción** (ver la nota de abajo) |
 | `APP_SUBSCRIPTIONS_RETURN_URL` | `https://<dominio-del-frontend>/suscripcion-institucional` (HTTPS obligatorio) |
 
 En LIVE no se usan `APP_SUBSCRIPTIONS_BUYER_ID`, `APP_SUBSCRIPTIONS_BUYER_EMAIL` ni `APP_SUBSCRIPTIONS_LOCAL_API`. Mercado Pago exige `payer_email`. En LIVE se envía el correo de la cuenta del administrador que contrata, así que esa cuenta debe tener un correo válido. Ese administrador debe iniciar sesión en Mercado Pago con ese mismo correo para autorizar el pago.
 
+> **`APP_SUBSCRIPTIONS_APPLICATION_ID` según el modo.** Mercado Pago devuelve en cada suscripción el campo `application_id` y el backend exige que sea **igual** al configurado.
+> - En **pruebas** (`MERCADO_PAGO_TEST`) es el **«N.º de la aplicación» que muestra Credenciales de prueba** del vendedor de prueba. **No** es el de la aplicación real: con el de la aplicación real, la verificación falla (`condition=application_id`) y el pago queda como incierto aunque Mercado Pago haya creado la suscripción.
+> - En **producción** (`MERCADO_PAGO_LIVE`) es el de la aplicación en producción (Detalles de la aplicación).
+>
+> Al cambiar de modo, cambia también `APP_SUBSCRIPTIONS_APPLICATION_ID` junto con el token y el `SELLER_ID`.
+
 Para **pruebas** en Render (`MERCADO_PAGO_TEST`), usa el mismo conjunto con estos cambios: `APP_SUBSCRIPTIONS_MODE=MERCADO_PAGO_TEST`, `APP_SUBSCRIPTIONS_LIVE_CONFIRMED=false` (o sin definir), el Access Token y la clave de **prueba**, el *User ID* del vendedor de prueba, y además `APP_SUBSCRIPTIONS_BUYER_ID` y `APP_SUBSCRIPTIONS_BUYER_EMAIL` del comprador de prueba.
+
+### Motivo de los fallos de verificación (registro en Render)
+
+Si «Preparar pago» no muestra el enlace, el motivo queda en **Render → servicio del backend → Logs** (nivel `WARN`). Busca `Mercado Pago request failed` o `not verified`. Nunca se registran el token, el correo del pagador, los cuerpos de petición o respuesta ni la clave del webhook.
+
+| Mensaje | Qué indica |
+|---|---|
+| `Mercado Pago request failed: method=… path=… http=… exception=… detail=…` | Falló la llamada. `path` no lleva identificadores ni query. `http=-` significa que no hubo respuesta (mira `exception`: `HttpTimeoutException`, `ConnectException`…). `detail` trae solo `error`, `message` y los `cause[].code` de Mercado Pago, acotados. |
+| `Subscription checkout not verified: step=<paso> condition=<condición> ref=<contrato>` | La respuesta llegó pero no pasó la verificación. `step` es `verify_seller`, `create`, `read_subscription` u `observe`. |
+| `Subscription not verified: step=observe condition=first_charge_date` | La fecha del primer cobro no coincide; el enlace no se expone. |
+| `… reconciliation deferred: condition=… ref=…` | Lo mismo, durante los reintentos de conciliación. |
+
+Condiciones nombradas: `seller_id`, `seller_site`, `seller_test_user_tag`, `http_status`, `io_error`, `response_not_json_object`, `provider_id_format`, `id`, `provider_id`, `external_reference`, `collector_id`, `application_id`, `live_mode`, `status`, `payer`, `recurrence`, `currency`, `amount`, `free_trial_or_plan`, `last_modified`, `checkout_link`, `first_charge_date`, `date_format_<campo>`. Las condiciones no cambian: solo se identifican. Los valores recibidos no se registran; compáralos con la consola de Mercado Pago.
 
 ## 5. Base de datos
 
