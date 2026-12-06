@@ -39,6 +39,7 @@ const server = createServer(async (req, res) => {
     const command = JSON.parse(Buffer.concat(chunks));
     assert.deepEqual(command.auto_recurring, { currency_id: 'PEN', frequency_type: 'months', frequency: 1, transaction_amount: 99 });
     assert.equal(command.status, 'pending');
+    assert.ok(command.reason.length <= 60, 'reason supera el límite de 60 caracteres de Mercado Pago');
     assert.equal(command.payer_email, 'subscription-buyer@example.invalid');
     assert.equal(new URL(command.back_url).searchParams.get('institucion'), String(ready.a));
     remote = { ...command, id: 'subtest1', collector_id: 1101, application_id: 1102, payer_id: 1103,

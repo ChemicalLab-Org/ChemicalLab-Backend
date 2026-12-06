@@ -64,6 +64,8 @@ Si «Preparar pago» no muestra el enlace, el motivo queda en **Render → servi
 | `Subscription not verified: step=observe condition=first_charge_date` | La fecha del primer cobro no coincide; el enlace no se expone. |
 | `… reconciliation deferred: condition=… ref=…` | Lo mismo, durante los reintentos de conciliación. |
 
+**Límite del campo `reason` (60 caracteres).** Mercado Pago rechaza con HTTP 400 (`message=reason has more than 60 characters`, seguido de `condition=http_status` en `step=create`) un `reason` de más de 60 caracteres. El backend envía `ChemicalLab <uuid-del-contrato>` (48 caracteres) y usa exactamente ese texto para crear y para buscar con `q`; el nombre del plan ya no forma parte del texto, así que renombrar el plan no puede volver a superar el límite.
+
 Condiciones nombradas: `seller_id`, `seller_site`, `seller_test_user_tag`, `http_status`, `io_error`, `response_not_json_object`, `provider_id_format`, `id`, `provider_id`, `external_reference`, `collector_id`, `application_id`, `live_mode`, `status`, `payer`, `recurrence`, `currency`, `amount`, `free_trial_or_plan`, `last_modified`, `checkout_link`, `first_charge_date`, `date_format_<campo>`. Las condiciones no cambian: solo se identifican. Los valores recibidos no se registran; compáralos con la consola de Mercado Pago.
 
 ## 5. Base de datos
