@@ -1,0 +1,59 @@
+# Blueprint de Render para el backend de ChemicalLab (plan gratuito, región Ohio).
+# Guía paso a paso y orden de arranque: docs/despliegue-render-neon.md.
+# La base es Neon (aws-us-east-2), inicializada antes con tools/neon-inicializar.ps1.
+# JVM, pool e hilos: variante «ligero-c1», medida en un contenedor de 512 MB (docs/software-verde-medicion-2026-12.md,
+# criterio 28). Si Render registra un reinicio por memoria, usar la variante «minimo-c1» medida:
+#   JAVA_TOOL_OPTIONS=-Xss512k -XX:MaxMetaspaceSize=192m -XX:ReservedCodeCacheSize=64m -XX:+UseSerialGC -Xmx96m -XX:TieredStopAtLevel=1
+#   DB_POOL_MAX=4, HTTP_MAX_THREADS=24
+# Con una cuota estricta de 0,1 CPU el inicio de sesión supera el plazo de transacción de 3 s: comprobar en Render
+# antes de la primera clase (docs/despliegue-render-neon.md, «Comprobación de CPU»).
+services:
+  - type: web
+    name: chemicallab-api
+    runtime: docker
+    region: ohio
+    plan: free
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: SPRING_PROFILES_ACTIVE
+        value: prod
+      - key: JAVA_TOOL_OPTIONS
+        value: "-Xss512k -XX:MaxMetaspaceSize=192m -XX:ReservedCodeCacheSize=64m -XX:+UseSerialGC -XX:MaxRAMPercentage=50 -XX:TieredStopAtLevel=1"
+      - key: DB_POOL_MAX
+        value: "5"
+      - key: DB_POOL_MIN_IDLE
+        value: "0"
+      - key: DB_POOL_IDLE_TIMEOUT_MS
+        value: "120000"
+      - key: HTTP_MAX_THREADS
+        value: "32"
+      - key: API_DOCS_ENABLED
+        value: "false"
+      - key: SPRING_JPA_HIBERNATE_DDL_AUTO
+        value: validate
+      - key: SPRING_JPA_SHOW_SQL
+        value: "false"
+      - key: APP_DEMO_ENABLED
+        value: "false"
+      - key: APP_AGREEMENTS_ENABLED
+        value: "true"
+      - key: APP_SUBSCRIPTIONS_ACCESS_ENABLED
+        value: "true"
+      - key: APP_SUBSCRIPTIONS_MODE
+        value: DISABLED
+      - key: APP_SUBSCRIPTIONS_PAYMENTS_DISABLED
+        value: "true"
+      # Render genera un valor aleatorio de 256 bits en Base64, válido para la firma JWT.
+      - key: APP_JWT_SECRET
+        generateValue: true
+      # Se piden al crear el Blueprint; no se guardan en el repositorio.
+      - key: SPRING_DATASOURCE_URL
+        sync: false
+      - key: SPRING_DATASOURCE_USERNAME
+        sync: false
+      - key: SPRING_DATASOURCE_PASSWORD
+        sync: false
+      - key: APP_CORS_ALLOWED_ORIGINS
+        sync: false

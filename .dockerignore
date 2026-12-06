@@ -1,0 +1,9 @@
+# Solo el código fuente entra en el contexto de construcción: menos bytes enviados y menos capas invalidadas.
+target/
+.git/
+.idea/
+.vscode/
+*.log
+docs/
+tools/
+HELP.md

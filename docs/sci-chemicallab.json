@@ -1,0 +1,23 @@
+{
+  "tipo": "ESTIMACIÓN PARCIAL, no huella medida. Ver docs/sci-chemicallab.md",
+  "fecha": "2026-12-05",
+  "unidadFuncional": "Una clase de 40 minutos: 1 docente y 30 alumnos con pizarra, evaluación y lecturas",
+  "energiaKWhPorClase": {
+    "servidoresCpuMarginal": 0.00105
+  },
+  "supuestos": {
+    "cpuSegundosPorClase": 526,
+    "julesPorSegundoCpu": 7.17,
+    "origenCoeficiente": "Pendiente RAPL paquete ~ CPU ajena, campaña alternada 2026-12-05, Intel Core i5-10300H"
+  },
+  "intensidadGCO2ePorKWh": 415.5,
+  "origenIntensidad": "EPA eGRID2023 subregión RFCW (916,054 lb CO2e/MWh). Pertenencia de Ohio a RFCW no verificada.",
+  "incorporadasGCO2ePorClase": 0.0,
+  "variablesFaltantes": [
+    "Intensidad eléctrica verificada de Ohio (Render y Neon) y del SEIN del Perú (clientes)",
+    "Energía de plataforma (memoria, hipervisor, almacenamiento, PUE) y de red",
+    "Energía de los 31 dispositivos cliente",
+    "Emisiones incorporadas M del hardware",
+    "Uso real del piloto (clases, duración, despertares)"
+  ]
+}

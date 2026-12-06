@@ -1,0 +1,35 @@
+# PLANTILLA: copiar a .github/workflows/supervision-verde.yml para activarla. Se entrega aquí porque publicar
+# workflows exige el permiso `workflow` del token de GitHub (paso del operador, ver docs/despliegue-render-neon.md).
+# Supervisión verde semanal del backend desplegado (docs/software-verde-medicion-2026-12.md, criterio 32).
+# Una ejecución corta (≈1–5 min) que despierta el servicio, mide arranque en frío y latencia de /api/health y
+# guarda una línea JSON como artefacto. No usa secretos: solo la variable de repositorio CHEMICALLAB_API_ORIGIN.
+# Sin esa variable, el trabajo termina sin hacer peticiones. GitHub solo programa el cron en la rama por defecto.
+name: supervision-verde
+on:
+  schedule:
+    - cron: '30 12 * * 1'   # lunes 07:30 en Lima (UTC−5)
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  medir:
+    if: ${{ vars.CHEMICALLAB_API_ORIGIN != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/supervision-verde.py
+            docs/sci-chemicallab.json
+          sparse-checkout-cone-mode: false
+      - name: Medir
+        env:
+          ORIGEN: ${{ vars.CHEMICALLAB_API_ORIGIN }}
+        run: python3 tools/supervision-verde.py "$ORIGEN" --registro supervision.jsonl --sci-config docs/sci-chemicallab.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supervision-verde-${{ github.run_id }}
+          path: supervision.jsonl
+          retention-days: 90
