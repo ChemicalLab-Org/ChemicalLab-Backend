@@ -16,7 +16,8 @@ public class WhiteboardRealtimeAccess {
     private final StudentProfileRepository students;
     private final WhiteboardParticipantRepository participants;
 
-    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW, timeout = 2)
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW,
+            timeoutString = "${app.timeouts.session-revalidate-seconds:2}")
     public void observe(SessionPrincipal actor, long boardId) {
         var board = boards.findById(boardId).orElseThrow(WhiteboardRealtimeAccess::denied);
         if (board.getStatus() == WhiteboardSessionStatus.CLOSED) throw denied();

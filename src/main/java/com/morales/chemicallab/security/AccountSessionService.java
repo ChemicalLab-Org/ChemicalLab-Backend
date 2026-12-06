@@ -71,7 +71,8 @@ public class AccountSessionService {
     }
 
     /** Same persistent policy as HTTP/CONNECT, with no stale managed entities. */
-    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW, timeout = 2)
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW,
+            timeoutString = "${app.timeouts.session-revalidate-seconds:2}")
     public void revalidate(SessionPrincipal principal) {
         AccountSession session = sessions.findWithUserById(principal.sessionId())
                 .orElseThrow(AccountSessionService::invalid);
