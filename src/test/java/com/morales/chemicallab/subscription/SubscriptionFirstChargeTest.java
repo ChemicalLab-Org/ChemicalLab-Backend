@@ -57,4 +57,69 @@ class SubscriptionFirstChargeTest {
         assertThat(SubscriptionWorkflow.firstChargeRespected(TRIAL_END, "authorized", node, TRIAL_END.plusMonths(1),
                 TRIAL_END.plusDays(1))).isTrue();
     }
+
+    // ---- Respuestas reales del sandbox: el primer cobro diferido llega como free_trial de N días enteros ----
+
+    private static final OffsetDateTime CREATED = OffsetDateTime.parse("2026-12-06T02:44:22-05:00");
+
+    private static ObjectNode sandbox(String start, String freeTrial) throws Exception {
+        var node = (ObjectNode) JSON.readTree("{\"preapproval_plan_id\":null,\"auto_recurring\":{\"frequency\":1,"
+                + "\"frequency_type\":\"months\",\"transaction_amount\":99.0,\"currency_id\":\"PEN\",\"start_date\":\"" + start
+                + "\",\"has_billing_day\":false,\"free_trial\":" + freeTrial + "}}");
+        return node;
+    }
+
+    @Test
+    void collegeCaseIsAccepted() throws Exception {
+        // Pedido 2027-01-06T02:44:08; el proveedor cobra 14 s después (creación + 31 días).
+        var first = OffsetDateTime.parse("2027-01-06T02:44:08-05:00");
+        var next = OffsetDateTime.parse("2027-01-06T02:44:22-05:00");
+        var node = sandbox("2027-01-06T02:44:08-05:00", "{\"frequency\":31,\"frequency_type\":\"days\",\"first_invoice_offset\":31}");
+        assertThat(SubscriptionWorkflow.freeTrialAcceptable(first, node.path("auto_recurring"))).isTrue();
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "pending", node, next, CREATED)).isTrue();
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "authorized", node, next, CREATED)).isTrue();
+    }
+
+    @Test
+    void anotherCalendarDayInLimaIsAcceptedWhenWithinTwentyFourHours() throws Exception {
+        // Pedido 2027-01-05T23:15:38; cobro 2 h 32 min después, ya en otro día calendario.
+        var first = OffsetDateTime.parse("2027-01-05T23:15:38-05:00");
+        var next = OffsetDateTime.parse("2027-01-06T01:47:27-05:00");
+        var node = sandbox("2027-01-05T23:15:38-05:00", "{\"frequency\":31,\"frequency_type\":\"days\"}");
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "authorized", node, next, CREATED)).isTrue();
+    }
+
+    @Test
+    void chargeBeforeTheRequestedInstantOrTooLateIsRejected() throws Exception {
+        var first = OffsetDateTime.parse("2027-01-06T02:44:08-05:00");
+        var node = sandbox("2027-01-06T02:44:08-05:00", "{\"frequency\":31,\"frequency_type\":\"days\"}");
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "authorized", node, first.minusSeconds(2), CREATED)).isFalse();
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "authorized", node, first.minusHours(2), CREATED)).isFalse();
+        // Mercado Pago devuelve segundos enteros: hasta 1 s menos que un instante con fracciones sigue siendo ese mismo segundo.
+        var fractional = first.plusNanos(260_000_000);
+        assertThat(SubscriptionWorkflow.firstChargeRespected(fractional, "authorized", node, first, CREATED)).isTrue();
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "authorized", node, first.plusHours(24).plusMinutes(5), CREATED)).isTrue();
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "authorized", node, first.plusHours(24).plusMinutes(6), CREATED)).isFalse();
+        assertThat(SubscriptionWorkflow.firstChargeRespected(first, "authorized", node, first.plusDays(2), CREATED)).isFalse();
+    }
+
+    @Test
+    void freeTrialIsOnlyAcceptedAsTheDeferredFirstCharge() throws Exception {
+        var first = OffsetDateTime.parse("2027-01-06T02:44:08-05:00");
+        String ok = "{\"frequency\":31,\"frequency_type\":\"days\"}";
+        assertThat(SubscriptionWorkflow.freeTrialAcceptable(first, sandbox("2027-01-06T02:44:08-05:00", ok).path("auto_recurring"))).isTrue();
+        assertThat(SubscriptionWorkflow.freeTrialAcceptable(first, sandbox("2027-01-06T02:44:08-05:00",
+                "{\"frequency\":1,\"frequency_type\":\"months\"}").path("auto_recurring"))).isTrue();
+        // Sin firstChargeAt, cualquier free_trial sigue prohibido.
+        assertThat(SubscriptionWorkflow.freeTrialAcceptable(null, sandbox("2027-01-06T02:44:08-05:00", ok).path("auto_recurring"))).isFalse();
+        // Ausente o null: sin prueba gratuita, en ambos casos.
+        assertThat(SubscriptionWorkflow.freeTrialAcceptable(null, sandbox("2027-01-06T02:44:08-05:00", "null").path("auto_recurring"))).isTrue();
+        assertThat(SubscriptionWorkflow.freeTrialAcceptable(first, sandbox("2027-01-06T02:44:08-05:00", "null").path("auto_recurring"))).isTrue();
+        for (String bad : new String[] {"{\"frequency\":0,\"frequency_type\":\"days\"}", "{\"frequency\":-1,\"frequency_type\":\"days\"}",
+                "{\"frequency\":1.5,\"frequency_type\":\"days\"}", "{\"frequency\":\"31\",\"frequency_type\":\"days\"}",
+                "{\"frequency\":31,\"frequency_type\":\"weeks\"}", "{\"frequency\":31}", "{}", "\"\"", "[]", "31"}) {
+            assertThat(SubscriptionWorkflow.freeTrialAcceptable(first, sandbox("2027-01-06T02:44:08-05:00", bad).path("auto_recurring")))
+                    .as(bad).isFalse();
+        }
+    }
 }

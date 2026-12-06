@@ -272,7 +272,8 @@ class SubscriptionWorkflow {
         require(recurring.path("frequency").asInt() == 1 && "months".equals(recurring.path("frequency_type").asText()), "recurrence");
         require(contract.plan().currency().equals(recurring.path("currency_id").asText()), "currency");
         require(amount(recurring, "transaction_amount", contract.plan().monthlyAmount()), "amount");
-        require(!recurring.hasNonNull("free_trial") && !node.hasNonNull("preapproval_plan_id"), "free_trial_or_plan");
+        require(!node.hasNonNull("preapproval_plan_id"), "preapproval_plan_id");
+        require(freeTrialAcceptable(contract.firstChargeAt(), recurring), "free_trial");
         OffsetDateTime version = time(node, "last_modified");
         require(version != null, "last_modified");
         String checkout = null;
@@ -304,16 +305,44 @@ class SubscriptionWorkflow {
         return status;
     }
 
+    /**
+     * free_trial solo se acepta como el primer cobro diferido que pedimos. Mercado Pago (sandbox) lo modela como una prueba
+     * gratuita de N días desde la creación. Se acepta únicamente si el contrato tiene firstChargeAt y free_trial es un
+     * objeto con frequency entera positiva y frequency_type days o months. Todo lo demás se rechaza: cualquier free_trial sin
+     * firstChargeAt; un valor que no sea objeto ("" , número, lista); el objeto vacío {}; frequency 0, negativa, decimal,
+     * texto o ausente; y frequency_type desconocido o ausente. Ausente o null (hasNonNull falso) significa sin prueba gratuita.
+     */
+    static boolean freeTrialAcceptable(OffsetDateTime firstChargeAt, JsonNode recurring) {
+        if (!recurring.hasNonNull("free_trial")) return true;
+        if (firstChargeAt == null) return false;
+        var trial = recurring.path("free_trial");
+        var frequency = trial.path("frequency");
+        return trial.isObject() && frequency.isIntegralNumber() && frequency.asLong() > 0
+                && Set.of("days", "months").contains(trial.path("frequency_type").asText());
+    }
+
     private boolean expectedPayer(Contract contract, long payer) {
         if (payer <= 0) return false;
         if (contract.payer() != null && contract.payer() != payer) return false;
         return settings.live() || payer == settings.buyerId();
     }
 
+    /** Cuánto puede retrasarse el primer cobro respecto de la fecha pedida: 24 h de la prueba de N días enteros más 5 min. */
+    static final java.time.Duration MAX_LATE = java.time.Duration.ofHours(24).plusMinutes(5);
+
     /**
-     * Primer cobro diferido (pago preparado en la prueba). Mientras está pendiente, Mercado Pago debe devolver la misma
-     * fecha de inicio solicitada; ya autorizada, el próximo cobro debe ser ese día (o posterior una vez alcanzado).
-     * Se compara el día calendario en Lima porque el proveedor puede normalizar la hora.
+     * Primer cobro diferido (pago preparado en la prueba). Propiedad de seguridad: nunca se cobra antes de la fecha pedida
+     * y no se retrasa más de 24 h (+5 min). Mercado Pago (sandbox) convierte la fecha en una prueba gratuita de N días
+     * enteros contados desde la creación (N redondeado hacia arriba), así que el cobro cae entre 0 y 24 h después de lo pedido,
+     * posiblemente en otro día calendario.
+     * <ul>
+     * <li>Pendiente: start_date debe devolverse y ser el día de Lima solicitado (se compara el día porque el proveedor
+     *     puede normalizar la hora).</li>
+     * <li>Autorizada y antes de la fecha, sin cuotas cobradas: next_payment_date en [firstChargeAt, firstChargeAt + 24 h + 5 min].
+     *     El límite inferior se trunca al segundo porque Mercado Pago devuelve fechas sin fracciones; es una tolerancia
+     *     menor a 1 s a favor de no rechazar un cobro legítimo y nunca permite cobrar un segundo entero antes.</li>
+     * <li>Alcanzada la fecha o con cuotas cobradas: el próximo cobro no puede ser anterior al día pedido (lógica previa).</li>
+     * </ul>
      */
     static boolean firstChargeRespected(OffsetDateTime first, String status, JsonNode node, OffsetDateTime next,
                                         OffsetDateTime now) {
@@ -323,10 +352,12 @@ class SubscriptionWorkflow {
         if (start != null && !start.atZoneSameInstant(LIMA).toLocalDate().equals(earliest)) return false;
         if ("pending".equals(status)) return start != null;
         if (next == null) return false;
-        var day = next.atZoneSameInstant(LIMA).toLocalDate();
-        // Antes de la fecha, y sin cuotas cobradas, el próximo cobro debe ser exactamente ese día.
         boolean charged = node.path("summarized").path("charged_quantity").asInt(0) > 0;
-        return first.isAfter(now) && !charged ? day.equals(earliest) : !day.isBefore(earliest);
+        if (first.isAfter(now) && !charged) {
+            return !next.isBefore(first.truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
+                    && !next.isAfter(first.plus(MAX_LATE));
+        }
+        return !next.atZoneSameInstant(LIMA).toLocalDate().isBefore(earliest);
     }
 
     private boolean observeInvoice(JsonNode invoice, String invoiceId, String notifiedPayment, Contract known, String knownId) {

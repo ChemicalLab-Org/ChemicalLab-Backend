@@ -89,6 +89,13 @@ class SubscriptionDiagnosticsTest {
         return settings;
     }
 
+    /** Para el workflow el proveedor es un mock: se usa el modo de pruebas real para que el enlace de checkout sea el de Mercado Pago. */
+    private SubscriptionSettings workflowSettings() {
+        var settings = settings();
+        settings.setMode(SubscriptionSettings.Mode.MERCADO_PAGO_TEST);
+        return settings;
+    }
+
     private String logText() {
         var text = new StringBuilder();
         for (ILoggingEvent event : logs.list) text.append(event.getFormattedMessage()).append('\n');
@@ -171,7 +178,7 @@ class SubscriptionDiagnosticsTest {
     }
 
     private String failedCondition(Consumer<ObjectNode> change) {
-        var settings = settings();
+        var settings = workflowSettings();
         var ledger = mock(SubscriptionLedger.class);
         var provider = mock(MercadoPagoSubscriptions.class);
         when(ledger.payerEmail(anyLong())).thenReturn(EMAIL);
@@ -206,7 +213,9 @@ class SubscriptionDiagnosticsTest {
         logs.list.clear();
         assertThat(failedCondition(n -> ((ObjectNode) n.get("auto_recurring")).put("transaction_amount", 1))).contains("condition=amount");
         logs.list.clear();
-        assertThat(failedCondition(n -> ((ObjectNode) n.get("auto_recurring")).putObject("free_trial"))).contains("condition=free_trial_or_plan");
+        assertThat(failedCondition(n -> ((ObjectNode) n.get("auto_recurring")).putObject("free_trial"))).contains("condition=free_trial");
+        logs.list.clear();
+        assertThat(failedCondition(n -> n.put("preapproval_plan_id", "plan1"))).contains("condition=preapproval_plan_id");
         logs.list.clear();
         assertThat(failedCondition(n -> n.remove("last_modified"))).contains("condition=last_modified");
         logs.list.clear();
@@ -220,7 +229,7 @@ class SubscriptionDiagnosticsTest {
         when(ledger.payerEmail(anyLong())).thenReturn(EMAIL);
         when(ledger.reserve(anyLong(), anyLong())).thenReturn(contract());
         doThrow(new MercadoPagoSubscriptions.Unverified("seller_id")).when(provider).verifySeller();
-        new SubscriptionWorkflow(settings(), ledger, provider).checkout(7, 9);
+        new SubscriptionWorkflow(workflowSettings(), ledger, provider).checkout(7, 9);
         assertThat(logText()).contains("step=verify_seller", "condition=seller_id");
         verify(ledger, never()).claimCreation(any());
 
@@ -232,7 +241,35 @@ class SubscriptionDiagnosticsTest {
         when(ledger2.claimCreation(any())).thenReturn(true);
         when(provider2.create(any(), anyLong(), any(), any(), any(), any()))
                 .thenThrow(new MercadoPagoSubscriptions.Unverified("http_status"));
-        new SubscriptionWorkflow(settings(), ledger2, provider2).checkout(7, 9);
+        new SubscriptionWorkflow(workflowSettings(), ledger2, provider2).checkout(7, 9);
         assertThat(logText()).contains("step=create", "condition=http_status").doesNotContain(EMAIL);
+    }
+
+    @Test
+    void deferredFirstChargeAsFreeTrialPassesOnlyWithFirstChargeAt() {
+        var first = OffsetDateTime.now().plusDays(30);
+        Consumer<ObjectNode> sandbox = n -> {
+            ((ObjectNode) n.get("auto_recurring")).put("start_date", MercadoPagoSubscriptions.startDate(first))
+                    .putObject("free_trial").put("frequency", 31).put("frequency_type", "days");
+        };
+        for (boolean deferred : new boolean[] {true, false}) {
+            logs.list.clear();
+            var ledger = mock(SubscriptionLedger.class);
+            var provider = mock(MercadoPagoSubscriptions.class);
+            var contract = new Contract(REF, 7, 9, 1, "MERCADO_PAGO_TEST", null, "PENDING", null, null, null, 0, PLAN,
+                    deferred ? first : null, null, null, false);
+            when(ledger.payerEmail(anyLong())).thenReturn(EMAIL);
+            when(ledger.reserve(anyLong(), anyLong())).thenReturn(contract);
+            when(ledger.claimCreation(any())).thenReturn(true);
+            when(provider.create(any(), anyLong(), any(), any(), any(), any())).thenReturn(remote("ABC123", n -> {}));
+            when(provider.subscription("ABC123")).thenReturn(remote("ABC123", sandbox));
+            new SubscriptionWorkflow(workflowSettings(), ledger, provider).checkout(7, 9);
+            if (deferred) {
+                verify(ledger, never()).audit(anyLong(), any(), any(), eq("CHECKOUT_UNCERTAIN"), any());
+                assertThat(logText()).doesNotContain("not verified");
+            } else {
+                assertThat(logText()).contains("condition=free_trial");
+            }
+        }
     }
 }
