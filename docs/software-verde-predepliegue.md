@@ -33,6 +33,10 @@ La revisión aplica los puntos 3 y 4 en la ayuda y la barra lateral. El navegado
 
 Se considera el impacto energético de los flujos reales y de las opciones de arquitectura. La comparación cuantitativa cubre dos versiones del mismo stack. La evaluación de las otras opciones es cualitativa. El análisis de carbono del servicio pendiente requiere la frontera, la electricidad y la infraestructura del alojamiento seleccionado. [Método SCI](https://github.com/Green-Software-Foundation/sci/blob/main/SPEC.md).
 
+## Configuración controlada de medición
+
+Desde el 5 de diciembre de 2026, toda campaña de energía empieza con `pwsh tools/medicion-controlada.ps1 -Accion Aplicar` y termina con `-Accion Restaurar`. La configuración aplicada mantiene el plan de energía fijo y el equipo en corriente alterna sin carga de batería. Deja la pantalla interna al 30 %, sin monitores externos, y el Bluetooth apagado. Detiene la sincronización de OneDrive y registra los periféricos, la GPU dedicada, el tráfico Wi-Fi y los procesos en segundo plano. Cada resultado guarda el SHA-256 de ese registro y la CPU ajena medida por ventana. Los resultados, la atribución por proceso y los límites para 512 MB están en [la medición de diciembre](software-verde-medicion-2026-12.md). Las decisiones que reducen trabajo están en [decisiones-verdes.md](decisiones-verdes.md) y la estimación SCI en [sci-chemicallab.md](sci-chemicallab.md).
+
 ## Avisos y actividad de vistas
 
 La revisión del frontend buscó permisos Web Push, gestores de suscripciones, service workers y solicitudes de notificación. La del backend buscó emisores de correo, notificaciones comerciales y tareas programadas. El alcance revisado carece de avisos opcionales activos. Los estados de formularios y errores son información de uso. STOMP, reconciliación, vencimiento de intentos y revocación son comunicaciones funcionales. El módulo que recibe notificaciones comerciales permanece deshabilitado. No se incorpora un modo de ahorro que interrumpa esos controles.
