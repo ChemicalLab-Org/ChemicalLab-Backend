@@ -36,7 +36,7 @@ El despliegue previsto para el piloto usa planes gratuitos:
 
 Con una cuota de CPU muy baja (el plan gratuito de Render anuncia 0,1 CPU) el kernel estrangula la JVM: el hash Argon2id de un inicio de sesión deja sin CPU a los demás hilos y los plazos de transacción de 2 y 3 s vencen antes de que la base conteste. Como la evidencia de auditoría es obligatoria y falla cerrada, el resultado es una respuesta 503 `AUDIT_UNAVAILABLE` o un 500, aunque la contraseña sea correcta. Los plazos son ahora propiedades con variable de entorno. **Los valores por omisión son exactamente los anteriores**, pensados para una base local.
 
-| Variable de entorno | Propiedad | Por omisión | Medido en 0,1 y 0,25 CPU |
+| Variable de entorno | Propiedad | Por omisión | Valor medido (0,1 y 0,25 CPU) |
 |---|---|---|---|
 | `APP_TIMEOUT_AUTH_LIMITS_TX_SECONDS` | `app.timeouts.auth-limits-tx-seconds` | 3 | 20 |
 | `APP_TIMEOUT_AUTH_LIMITS_STATEMENT_MS` | `app.timeouts.auth-limits-statement-ms` | 1500 | 15000 |
@@ -45,6 +45,22 @@ Con una cuota de CPU muy baja (el plan gratuito de Render anuncia 0,1 CPU) el ke
 | `APP_TIMEOUT_AUDIT_REJECTION_LOCK_MS` | `app.timeouts.audit-rejection-lock-ms` | 250 | 5000 |
 | `APP_TIMEOUT_AUDIT_REJECTION_STATEMENT_MS` | `app.timeouts.audit-rejection-statement-ms` | 1500 | 10000 |
 | `APP_TIMEOUT_SESSION_REVALIDATE_SECONDS` | `app.timeouts.session-revalidate-seconds` | 2 | 15 |
+
+### Valores para pegar en Render a 0,1 CPU (plan gratuito)
+
+En **Environment** del servicio, añade exactamente estas siete variables. Son los valores con los que se midieron los 50 inicios de sesión a 0,1 CPU de la tabla de abajo (25 por serie, 2 series, todos con respuesta 200):
+
+```
+APP_TIMEOUT_AUTH_LIMITS_TX_SECONDS=20
+APP_TIMEOUT_AUTH_LIMITS_STATEMENT_MS=15000
+APP_TIMEOUT_AUTH_LIMITS_LOCK_MS=10000
+APP_TIMEOUT_AUDIT_REJECTION_TX_SECONDS=15
+APP_TIMEOUT_AUDIT_REJECTION_LOCK_MS=5000
+APP_TIMEOUT_AUDIT_REJECTION_STATEMENT_MS=10000
+APP_TIMEOUT_SESSION_REVALIDATE_SECONDS=15
+```
+
+Para 0,25 CPU se midieron **los mismos valores** (25/25 inicios correctos y 10/10 rondas completas); no hay un juego distinto para 0,25 CPU. Dos advertencias para 0,1 CPU: el inicio de sesión más lento medido fue de 18,8 s, cerca del plazo de 20 s de `APP_TIMEOUT_AUTH_LIMITS_TX_SECONDS`, y no se probaron valores mayores; y en una de las dos series la entrega de la pizarra en tiempo real falló en todas las rondas aunque los inicios de sesión no fallaron. Estas variables evitan los 500/503 de los inicios de sesión, **no hacen fiable 0,1 CPU para una clase completa**.
 
 Ampliar un plazo no relaja ninguna defensa: no cambia Argon2id, ni la verificación doble, ni los límites de intentos, ni el carácter obligatorio de la auditoría. Solo da más tiempo a la base antes de rendirse.
 
