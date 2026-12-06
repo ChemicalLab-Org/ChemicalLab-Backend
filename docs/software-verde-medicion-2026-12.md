@@ -8,6 +8,8 @@ Campañas del 5 de diciembre de 2026 en el equipo de desarrollo: Intel Core i5-1
 | Optimizado (B) | backend `cd28e78`, PR #89 | `66f84a9ae739d59d0e03ef7bc20cba27f6ce75ccdb641e45edb801c455fe0187` |
 | `develop` | backend `be2c026`, con las PRs #95 y #96 | `844f32cc823bd2f062af5a36e7050c1d8d221beeb6237c051ad9158ed4f8ae38` |
 
+El 6 de diciembre se añadieron [mediciones del servicio desplegado](#despliegue-real-en-render-y-neon-6-de-diciembre-de-2026), que son de tiempos y uso, no de energía.
+
 Las herramientas están en `tools/` y registran su propio SHA-256 en cada resultado. La energía proviene de la interfaz EMI de Windows, dominios RAPL del paquete Intel ([método](medicion-local-emi.md)). Ninguna cifra de este documento es la energía de un servidor de Render o de Neon.
 
 ## Criterio 20: configuración controlada de medición
@@ -156,3 +158,62 @@ Ninguna ejecución registró eventos `max`, `oom` ni `oom_kill` del cgroup.
 - **Fallos observados.** Un `TransactionException` de Hibernate se responde como 500 genérico en lugar del 503 `QUERY_TIMEOUT` que reciben los plazos de Spring, y el manejador genérico no registra la excepción. Se documenta para su revisión; no se cambia en esta rama.
 
 **Límites del ensayo.** `--cpus=0.1` limita la cuota de CFS a 10 ms por cada 100 ms. Render no documenta si su 0,1 CPU es una cuota estricta o admite ráfagas ([detalle](proveedores-energia-render-neon.md#render)). La memoria del cgroup incluye la caché de páginas del JAR, que el núcleo puede liberar, así que un pico cercano a 512 MiB sin eventos `max` ni `oom` no indica un OOM inminente. La red es local: la latencia entre Render y Neon, y desde Perú, se suma en el hosting real.
+
+## Despliegue real en Render y Neon, 6 de diciembre de 2026
+
+Backend en Render gratuito (Docker, 0,1 CPU y 512 MB, Ohio; rama `develop`, commit `87eead8`) y Neon gratuito (AWS US East 2, Ohio; Postgres 18). Las horas son de Perú (GMT−5). Las capturas de los paneles se conservan fuera del repositorio y se citan por su nombre de archivo.
+
+### Arranque en frío
+
+`tools/supervision-verde.py` (solo `/api/health`, `--muestras 3 --limite 600`) con 17 minutos de reposo antes de cada medición. El servicio estaba dormido las tres veces.
+
+| Medición | Hora de la respuesta | Primer 200 | Spring Boot según Render (`Started … in`) | Instancia | En caliente, mediana / máximo |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 04:14 | 114,4 s | 99,5 s | `pp429` | 200 / 429 ms |
+| 2 | 04:33 | 114,5 s | 100,3 s | `xvxcv` | 197 / 426 ms |
+| 3 | 04:52 | 115,4 s | 102,0 s | `pczkf` | 178 / 195 ms |
+
+De los ≈115 s, ≈100 s son el arranque de Spring Boot y el resto corresponde a despertar la instancia (resta, no medición directa). Los registros están en `render-logs-started-tiempos-de-arranque.png`.
+
+El contenedor local con una cuota estricta de 0,1 CPU había dado 257 s. Render arrancó en menos de la mitad; no se sabe por qué (no documenta si admite ráfagas y no se obtuvieron métricas de CPU).
+
+### Escalado a cero
+
+- **Render.** Tras el reposo, cada petición creó una instancia nueva. Los eventos del servicio no registran la suspensión por inactividad.
+- **Neon.** *Monitoring → System operations* muestra seis pares *Start compute* / *Suspend compute* entre el 5 de diciembre a las 21:32 y el 6 a las 05:12, todos correctos (`neon-system-operations-1.png`, `-2.png`). Los intervalos activos suman 358 min; a 0,25 CU son 1,49 CU-h, la cifra del *Overview*. No todos los ciclos se atribuyen a la demanda de la aplicación.
+
+Es escalado entre cero y una instancia. No hay autoescalado horizontal (el plan gratuito de Render no admite escalado) ni se observó un cambio de tamaño en Neon.
+
+### Uso informado por los proveedores
+
+| Dato | Valor | Fuente |
+| --- | --- | --- |
+| Neon, cómputo desde el 5 de diciembre | 1,49 CU-h | `neon-overview-ohio-free-uso.png` |
+| Neon, almacenamiento / historial / transferencia | 38,37 MB / 1,49 MB / 1,99 MB | misma captura |
+| Neon, retención del historial | 6 horas | `neon-overview-uso-y-retencion-6h.png` |
+| Render, salida de red del mes | 6 MB | `render-metrics-network-uso-del-mes.png` |
+
+Son datos de uso de recursos. Ninguno es energía ni carbono y no se incorporaron al [SCI](sci-chemicallab.md), que sigue siendo una estimación.
+
+### Límites
+
+- Un solo día: no es una serie periódica ni demuestra una tendencia.
+- La latencia se midió desde el equipo del operador y solo contra la sonda de vida, que no consulta la base.
+- No se midieron en Render los inicios de sesión, la pizarra ni la memoria, ni el arranque en frío de Neon visto desde la aplicación.
+- No se verificó qué variables de entorno tiene el servicio. Su nombre y su rama difieren de los de `render.yaml`, así que no se afirma que use la configuración `ligero-c1`.
+
+### Efecto en la matriz de software verde
+
+La matriz de 46 criterios pasa de 29 Sí · 16 No · 1 NA a **30 Sí · 14 No · 2 NA**.
+
+| Criterio | Estado | Motivo |
+| --- | --- | --- |
+| 8. Infraestructura elegida por eficiencia y renovables | No | No consta que las renovables decidieran la elección. |
+| 26. Proveedores comprometidos con renovables | No | Render no publica un compromiso propio ([proveedores](proveedores-energia-render-neon.md)). |
+| 27. Sin servidor o con autoescalado | **Sí** | Escalado a cero observado en Render y Neon, con el alcance descrito arriba. |
+| 30. Consolidación de centros de datos, si no hay nube | **NA** | El despliegue evaluado está en la nube. |
+| 32. Supervisión periódica de energía y huella | No | Tres mediciones de un día; el workflow semanal no está instalado y no hay datos de energía. |
+| 34. Electricidad de baja intensidad de carbono | No | Sin factor verificado de Ohio ni del SEIN. |
+| 35. Fuentes de energía renovable | No | El emparejamiento anual de Amazon no acredita el suministro. |
+| 36. Herramientas del proveedor para medir el impacto | No | Informan uso de recursos, no impacto. |
+| 38. Optimización con datos de supervisión | No | Los ajustes de JVM, pool, hilos y plazos salieron de mediciones locales; falta un ciclo en operación. |
