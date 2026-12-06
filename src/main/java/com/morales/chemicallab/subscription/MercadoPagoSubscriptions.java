@@ -2,6 +2,8 @@ package com.morales.chemicallab.subscription;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -16,13 +18,26 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.StreamSupport;
 
 @Component
 class MercadoPagoSubscriptions {
+    private static final Logger LOG = LoggerFactory.getLogger(MercadoPagoSubscriptions.class);
+    private static final Set<String> KNOWN_SEGMENTS = Set.of("users", "me", "preapproval", "search", "authorized_payments", "v1", "payments");
+    private static final Pattern EMAIL = Pattern.compile("[^\\s@<>\"']+@[^\\s@<>\"']+");
+
+    /** La respuesta no pudo verificarse; {@code reason} nombra la condición (nunca valores) para el diagnóstico. */
     static final class Unverified extends RuntimeException {
-        Unverified() { super("Mercado Pago response could not be verified"); }
+        private final String reason;
+        Unverified() { this("unspecified"); }
+        Unverified(String reason) {
+            super("Mercado Pago response could not be verified: " + reason);
+            this.reason = reason;
+        }
+        String reason() { return reason; }
     }
 
     private final SubscriptionSettings settings;
@@ -38,15 +53,21 @@ class MercadoPagoSubscriptions {
     /** Antes de crear o cancelar: la cuenta vendedora es la configurada, de Perú y del entorno correcto. */
     void verifySeller() {
         if (settings.mode() == SubscriptionSettings.Mode.LOCAL_TEST) return;
-        require(sellerMatches(get("/users/me")));
+        String mismatch = sellerMismatch(get("/users/me"));
+        if (mismatch != null) throw new Unverified(mismatch);
     }
 
     /** En pruebas, el vendedor debe ser una cuenta de prueba (tag test_user); en LIVE, nunca. */
-    boolean sellerMatches(JsonNode user) {
+    boolean sellerMatches(JsonNode user) { return sellerMismatch(user) == null; }
+
+    /** Nombre de la primera condición del vendedor que no se cumple, o null si todas se cumplen. */
+    private String sellerMismatch(JsonNode user) {
         boolean testUser = StreamSupport.stream(user.path("tags").spliterator(), false)
                 .anyMatch(tag -> "test_user".equals(tag.asText()));
-        return user.path("id").asLong() == settings.sellerId() && "MPE".equals(user.path("site_id").asText())
-                && testUser != settings.live();
+        if (user.path("id").asLong() != settings.sellerId()) return "seller_id";
+        if (!"MPE".equals(user.path("site_id").asText())) return "seller_site";
+        if (testUser == settings.live()) return "seller_test_user_tag";
+        return null;
     }
 
     JsonNode me() { return get("/users/me"); }
@@ -89,13 +110,14 @@ class MercadoPagoSubscriptions {
 
     private List<JsonNode> results(String path) {
         JsonNode results = get(path).path("results");
-        require(results.isArray());
+        require(results.isArray(), "results_array");
         return StreamSupport.stream(results.spliterator(), false).toList();
     }
 
     private JsonNode get(String path) { return send("GET", path, null); }
 
     private JsonNode send(String method, String path, Object body) {
+        int status = 0;
         try {
             var request = HttpRequest.newBuilder(settings.api().resolve(path)).timeout(Duration.ofSeconds(8))
                     .header("Accept", "application/json");
@@ -106,29 +128,83 @@ class MercadoPagoSubscriptions {
             else request.header("Content-Type", "application/json").method(method,
                     HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
             var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
-            require(response.statusCode() >= 200 && response.statusCode() < 300);
+            status = response.statusCode();
+            if (status < 200 || status >= 300) {
+                logFailure(method, path, status, null, errorDetail(response.body()));
+                throw new Unverified("http_status");
+            }
             JsonNode result = json.readTree(response.body());
-            require(result != null && result.isObject());
+            if (result == null || !result.isObject()) {
+                logFailure(method, path, status, null, "response_not_json_object");
+                throw new Unverified("response_not_json_object");
+            }
             return result;
         } catch (IOException ex) {
-            throw new Unverified();
+            logFailure(method, path, status, ex, null);
+            throw new Unverified("io_error");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            throw new Unverified();
+            logFailure(method, path, status, ex, null);
+            throw new Unverified("interrupted");
         }
+    }
+
+    /** WARN sin token, correo, cuerpos ni clave de webhook: método, ruta sin identificadores, HTTP, excepción y campos acotados. */
+    private void logFailure(String method, String path, int status, Exception ex, String detail) {
+        LOG.warn("Mercado Pago request failed: method={} path={} http={} exception={} detail={}", method, safePath(path),
+                status > 0 ? status : "-", ex != null ? ex.getClass().getSimpleName() : "-", detail != null ? detail : "-");
+    }
+
+    /** Ruta sin identificadores ni query: los segmentos desconocidos pasan a {id}. */
+    static String safePath(String path) {
+        String clean = path.split("\\?", 2)[0];
+        var out = new StringBuilder();
+        for (String segment : clean.split("/")) {
+            if (segment.isEmpty()) continue;
+            out.append('/').append(KNOWN_SEGMENTS.contains(segment) ? segment : "{id}");
+        }
+        return out.length() == 0 ? "/" : out.toString();
+    }
+
+    /** Solo error, message y cause[].code de la respuesta de error, acotados y sanitizados. */
+    String errorDetail(String body) {
+        try {
+            JsonNode node = json.readTree(body);
+            if (node == null || !node.isObject()) return "body_not_json_object";
+            var codes = new java.util.ArrayList<String>();
+            for (JsonNode cause : node.path("cause")) {
+                if (codes.size() >= 5) break;
+                String code = sanitize(cause.path("code").asText(""), 40);
+                if (!code.isEmpty()) codes.add(code);
+            }
+            return "error=" + sanitize(node.path("error").asText(""), 60)
+                    + " message=" + sanitize(node.path("message").asText(""), 160) + " cause=" + codes;
+        } catch (IOException ex) {
+            return "body_not_json";
+        }
+    }
+
+    private String sanitize(String value, int max) {
+        String clean = EMAIL.matcher(value).replaceAll("[email]");
+        String token = settings.token();
+        if (token != null && token.length() >= 8) clean = clean.replace(token, "[token]");
+        String secret = settings.webhookSecret();
+        if (secret != null && secret.length() >= 8) clean = clean.replace(secret, "[secret]");
+        clean = clean.replaceAll("[\\p{Cntrl}\\s]+", " ").trim();
+        return clean.length() > max ? clean.substring(0, max) + "..." : clean;
     }
 
     static String reason(String name, UUID ref) { return name + " " + ref; }
 
     static String checkedId(String id) {
-        require(id != null && id.matches("[A-Za-z0-9_-]{1,80}"));
+        require(id != null && id.matches("[A-Za-z0-9_-]{1,80}"), "provider_id_format");
         return id;
     }
 
     static OffsetDateTime time(JsonNode node, String field) {
         if (!node.hasNonNull(field)) return null;
         try { return OffsetDateTime.parse(node.path(field).asText()); }
-        catch (java.time.format.DateTimeParseException ex) { throw new Unverified(); }
+        catch (java.time.format.DateTimeParseException ex) { throw new Unverified("date_format_" + field); }
     }
 
     static boolean amount(JsonNode node, String field, BigDecimal expected) {
@@ -138,5 +214,10 @@ class MercadoPagoSubscriptions {
 
     static void require(boolean condition) {
         if (!condition) throw new Unverified();
+    }
+
+    /** Igual que {@link #require(boolean)}, pero deja el nombre de la condición en el motivo del fallo. */
+    static void require(boolean condition, String name) {
+        if (!condition) throw new Unverified(name);
     }
 }

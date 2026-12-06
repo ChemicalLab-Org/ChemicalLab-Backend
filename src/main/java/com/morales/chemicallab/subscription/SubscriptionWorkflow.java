@@ -59,19 +59,34 @@ class SubscriptionWorkflow {
         try {
             provider.verifySeller();
         } catch (Unverified ex) {
+            logCheckoutFailure("checkout", "verify_seller", contract.ref(), ex);
             ledger.audit(school, actor, contract.ref(), "SELLER_UNVERIFIED", null);
             return;
         }
         if (!ledger.claimCreation(contract)) return;
+        String step = "create";
         try {
             var created = provider.create(contract.ref(), contract.institutionId(), contract.plan().name(), contract.plan().monthlyAmount(),
                     contract.plan().currency(), contract.firstChargeAt(), payerEmail);
             String id = checkedId(created.path("id").asText());
-            observeContract(contract, provider.subscription(id), id);
+            step = "read_subscription";
+            var remote = provider.subscription(id);
+            step = "observe";
+            observeContract(contract, remote, id);
         } catch (Unverified ex) {
             // The POST may have committed. Retain the reservation and recover using the reference.
+            logCheckoutFailure("checkout", step, contract.ref(), ex);
             ledger.audit(school, actor, contract.ref(), "CHECKOUT_UNCERTAIN", null);
         }
+    }
+
+    /** Solo paso, nombre de la condición y referencia del contrato: ningún valor del proveedor ni dato del pagador. */
+    private static void logCheckoutFailure(String flow, String step, UUID ref, Unverified ex) {
+        LOG.warn("Subscription {} not verified: step={} condition={} ref={}", flow, step, ex.reason(), ref);
+    }
+
+    private static String reasonOf(RuntimeException ex) {
+        return ex instanceof Unverified unverified ? unverified.reason() : ex.getClass().getSimpleName();
     }
 
     @Scheduled(fixedDelayString = "${app.subscriptions.work-delay-ms:60000}")
@@ -85,7 +100,7 @@ class SubscriptionWorkflow {
             try {
                 matched = process(notice.kind(), notice.resource());
             } catch (RuntimeException ex) {
-                LOG.warn("Subscription notification verification deferred");
+                LOG.warn("Subscription notification verification deferred: condition={}", reasonOf(ex));
             }
             ledger.noticeResult(notice, matched || notice.attempts() >= 10);
         }
@@ -97,7 +112,7 @@ class SubscriptionWorkflow {
             try {
                 resolved = process(contract);
             } catch (RuntimeException ex) {
-                LOG.warn("Subscription reconciliation deferred");
+                LOG.warn("Subscription reconciliation deferred: condition={} ref={}", reasonOf(ex), contract.ref());
             }
             ledger.reconciliationResult(contract, resolved);
         }
@@ -109,7 +124,7 @@ class SubscriptionWorkflow {
             try {
                 resolved = processChange(change);
             } catch (RuntimeException ex) {
-                LOG.warn("Payment method change reconciliation deferred");
+                LOG.warn("Payment method change reconciliation deferred: condition={} ref={}", reasonOf(ex), change.ref());
             }
             ledger.changeResult(change, resolved);
         }
@@ -126,16 +141,22 @@ class SubscriptionWorkflow {
         try {
             provider.verifySeller();
         } catch (Unverified ex) {
+            logCheckoutFailure("method-change", "verify_seller", change.ref(), ex);
             ledger.audit(school, actor, null, "SELLER_UNVERIFIED", null);
             return;
         }
         if (!ledger.claimChange(change)) return;
+        String step = "create";
         try {
             var created = provider.create(change.ref(), change.institutionId(), change.plan().name(), change.plan().monthlyAmount(),
                     change.plan().currency(), change.firstChargeAt(), payerEmail);
             String id = checkedId(created.path("id").asText());
-            observeContract(change, provider.subscription(id), id);
+            step = "read_subscription";
+            var remote = provider.subscription(id);
+            step = "observe";
+            observeContract(change, remote, id);
         } catch (Unverified ex) {
+            logCheckoutFailure("method-change", step, change.ref(), ex);
             ledger.audit(school, actor, null, "METHOD_CHANGE_UNCERTAIN", null);
         }
     }
@@ -236,34 +257,38 @@ class SubscriptionWorkflow {
     }
 
     private String observeContract(Contract contract, JsonNode node, String id) {
-        require(id.equals(node.path("id").asText()) && (contract.providerId() == null || id.equals(contract.providerId())));
+        require(id.equals(node.path("id").asText()), "id");
+        require(contract.providerId() == null || id.equals(contract.providerId()), "provider_id");
         var recurring = node.path("auto_recurring");
         String rawStatus = node.path("status").asText();
         String status = "canceled".equals(rawStatus) ? "cancelled" : rawStatus;
         long payer = node.path("payer_id").asLong();
-        require(contract.ref().toString().equals(node.path("external_reference").asText())
-                && node.path("collector_id").asLong() == settings.sellerId()
-                && node.path("application_id").asLong() == settings.applicationId()
-                && (!node.hasNonNull("live_mode") || node.path("live_mode").asBoolean() == settings.live())
-                && RECURRENCE.contains(status)
-                && (expectedPayer(contract, payer) || payer == 0 && ("pending".equals(status) || "cancelled".equals(status)))
-                && recurring.path("frequency").asInt() == 1 && "months".equals(recurring.path("frequency_type").asText())
-                && contract.plan().currency().equals(recurring.path("currency_id").asText())
-                && amount(recurring, "transaction_amount", contract.plan().monthlyAmount())
-                && !recurring.hasNonNull("free_trial") && !node.hasNonNull("preapproval_plan_id"));
+        require(contract.ref().toString().equals(node.path("external_reference").asText()), "external_reference");
+        require(node.path("collector_id").asLong() == settings.sellerId(), "collector_id");
+        require(node.path("application_id").asLong() == settings.applicationId(), "application_id");
+        require(!node.hasNonNull("live_mode") || node.path("live_mode").asBoolean() == settings.live(), "live_mode");
+        require(RECURRENCE.contains(status), "status");
+        require(expectedPayer(contract, payer) || payer == 0 && ("pending".equals(status) || "cancelled".equals(status)), "payer");
+        require(recurring.path("frequency").asInt() == 1 && "months".equals(recurring.path("frequency_type").asText()), "recurrence");
+        require(contract.plan().currency().equals(recurring.path("currency_id").asText()), "currency");
+        require(amount(recurring, "transaction_amount", contract.plan().monthlyAmount()), "amount");
+        require(!recurring.hasNonNull("free_trial") && !node.hasNonNull("preapproval_plan_id"), "free_trial_or_plan");
         OffsetDateTime version = time(node, "last_modified");
-        require(version != null);
+        require(version != null, "last_modified");
         String checkout = null;
         if ("pending".equals(status) && node.hasNonNull("init_point")) {
             URI url;
             try { url = URI.create(node.path("init_point").asText()); }
-            catch (IllegalArgumentException ex) { throw new Unverified(); }
-            require(settings.checkoutAllowed(url));
+            catch (IllegalArgumentException ex) { throw new Unverified("checkout_link"); }
+            require(settings.checkoutAllowed(url), "checkout_link");
             checkout = url.toString();
         }
         var next = time(node, "next_payment_date");
         boolean respected = "cancelled".equals(status)
                 || firstChargeRespected(contract.firstChargeAt(), status, node, next, OffsetDateTime.now());
+        if (!respected) {
+            LOG.warn("Subscription not verified: step=observe condition=first_charge_date ref={}", contract.ref());
+        }
         Long observedPayer = payer > 0 ? payer : null;
         if (contract.change()) {
             // Cambio de método: la autorización nueva solo reemplaza a la anterior si quedó autorizada con la fecha exacta.
