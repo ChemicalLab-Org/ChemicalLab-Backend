@@ -66,7 +66,7 @@ class SubscriptionWorkflow {
         if (!ledger.claimCreation(contract)) return;
         String step = "create";
         try {
-            var created = provider.create(contract.ref(), contract.institutionId(), contract.plan().name(), contract.plan().monthlyAmount(),
+            var created = provider.create(contract.ref(), contract.institutionId(), contract.plan().monthlyAmount(),
                     contract.plan().currency(), contract.firstChargeAt(), payerEmail);
             String id = checkedId(created.path("id").asText());
             step = "read_subscription";
@@ -148,7 +148,7 @@ class SubscriptionWorkflow {
         if (!ledger.claimChange(change)) return;
         String step = "create";
         try {
-            var created = provider.create(change.ref(), change.institutionId(), change.plan().name(), change.plan().monthlyAmount(),
+            var created = provider.create(change.ref(), change.institutionId(), change.plan().monthlyAmount(),
                     change.plan().currency(), change.firstChargeAt(), payerEmail);
             String id = checkedId(created.path("id").asText());
             step = "read_subscription";
@@ -168,7 +168,7 @@ class SubscriptionWorkflow {
         }
         String id = change.providerId();
         if (id == null) {
-            List<String> ids = provider.find(change.ref(), change.plan().name());
+            List<String> ids = provider.find(change.ref());
             if (ids.size() != 1) return false;
             id = ids.get(0);
         }
@@ -191,7 +191,7 @@ class SubscriptionWorkflow {
         }
         String id = contract.providerId();
         if (id == null) {
-            List<String> ids = provider.find(contract.ref(), contract.plan().name());
+            List<String> ids = provider.find(contract.ref());
             if (ids.size() != 1) return false;
             id = ids.get(0);
         }
@@ -238,7 +238,7 @@ class SubscriptionWorkflow {
         var contract = byReference(subscription);
         if (contract == null || contract.sentAt() == null) return null;
         // A notification does not resolve a lost creation if the exact reference still matches multiple objects.
-        if (contract.providerId() == null && !provider.find(contract.ref(), contract.plan().name()).equals(List.of(id))) {
+        if (contract.providerId() == null && !provider.find(contract.ref()).equals(List.of(id))) {
             return null;
         }
         return contract;

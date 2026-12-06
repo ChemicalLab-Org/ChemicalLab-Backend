@@ -72,13 +72,13 @@ class MercadoPagoSubscriptions {
 
     JsonNode me() { return get("/users/me"); }
 
-    JsonNode create(UUID reference, long institutionId, String name, BigDecimal amount, String currency,
+    JsonNode create(UUID reference, long institutionId, BigDecimal amount, String currency,
                     OffsetDateTime firstCharge, String payerEmail) {
         var recurring = new java.util.LinkedHashMap<String, Object>(Map.of(
                 "frequency", 1, "frequency_type", "months", "transaction_amount", amount, "currency_id", currency));
         // Pago preparado en la prueba: el primer cobro se solicita para el fin de la prueba, nunca antes.
         if (firstCharge != null) recurring.put("start_date", startDate(firstCharge));
-        return send("POST", "/preapproval", Map.of("status", "pending", "reason", reason(name, reference),
+        return send("POST", "/preapproval", Map.of("status", "pending", "reason", reason(reference),
                 "external_reference", reference.toString(), "payer_email", payerEmail,
                 "back_url", settings.returnUrl(institutionId), "auto_recurring", recurring));
     }
@@ -88,8 +88,8 @@ class MercadoPagoSubscriptions {
                 .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX"));
     }
 
-    List<String> find(UUID reference, String name) {
-        var query = "/preapproval/search?limit=20&q=" + URLEncoder.encode(reason(name, reference), StandardCharsets.UTF_8);
+    List<String> find(UUID reference) {
+        var query = "/preapproval/search?limit=20&q=" + URLEncoder.encode(reason(reference), StandardCharsets.UTF_8);
         return results(query).stream().filter(row -> reference.toString().equals(row.path("external_reference").asText()))
                 .map(row -> checkedId(row.path("id").asText())).distinct().toList();
     }
@@ -194,7 +194,21 @@ class MercadoPagoSubscriptions {
         return clean.length() > max ? clean.substring(0, max) + "..." : clean;
     }
 
-    static String reason(String name, UUID ref) { return name + " " + ref; }
+    /** Mercado Pago rechaza un reason de más de 60 caracteres (HTTP 400). */
+    static final int REASON_MAX = 60;
+    private static final String REASON_BRAND = "ChemicalLab";
+
+    /**
+     * Única fuente del texto de la suscripción, usada al crear y al buscar con q. Es una marca fija legible para el comprador
+     * más el UUID completo, que acota la búsqueda; el nombre del plan no entra, así que renombrar el plan no puede
+     * superar el límite. La marca se recorta si hiciera falta para que el resultado nunca pase de 60 caracteres.
+     */
+    static String reason(UUID ref) {
+        String id = ref.toString();
+        int room = REASON_MAX - id.length() - 1;
+        String brand = REASON_BRAND.length() > room ? REASON_BRAND.substring(0, room) : REASON_BRAND;
+        return brand + " " + id;
+    }
 
     static String checkedId(String id) {
         require(id != null && id.matches("[A-Za-z0-9_-]{1,80}"), "provider_id_format");

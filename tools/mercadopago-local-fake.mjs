@@ -178,6 +178,10 @@ const server = createServer(async (req, res) => {
           || recurring.frequency !== 1 || recurring.frequency_type !== 'months' || !(Number(recurring.transaction_amount) > 0)) {
         return json(res, 400, { message: 'invalid preapproval' });
       }
+      // Límite real de Mercado Pago: reason de más de 60 caracteres devuelve 400.
+      if (String(command.reason ?? '').length > 60) {
+        return json(res, 400, { message: 'reason has more than 60 characters', error: 'bad_request', status: 400, cause: [] });
+      }
       const id = nextId('fakepre');
       const pre = { id, status: 'pending', reason: command.reason, external_reference: command.external_reference,
         payer_email: command.payer_email, payer_id: 0, back_url: command.back_url, collector_id: seller, application_id: application,
