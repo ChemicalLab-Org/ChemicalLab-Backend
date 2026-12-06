@@ -11,11 +11,12 @@ import java.util.Arrays;
 @Component
 @ConfigurationProperties("app.subscriptions")
 public class SubscriptionSettings {
-    public enum Mode { DISABLED, LOCAL_TEST, MERCADO_PAGO_TEST }
+    public enum Mode { DISABLED, LOCAL_TEST, MERCADO_PAGO_TEST, MERCADO_PAGO_LIVE }
 
     private boolean accessEnabled;
     private boolean paymentsDisabled;
     private Mode mode = Mode.DISABLED;
+    private boolean liveConfirmed;
     private URI localApi;
     private URI returnUrl;
     private String token = "";
@@ -26,13 +27,26 @@ public class SubscriptionSettings {
     private String buyerEmail = "";
 
     public void validate(Environment environment) {
-        if (!paymentsEnabled()) return;
-        if (Arrays.asList(environment.getActiveProfiles()).contains("prod")) {
-            throw new IllegalStateException("Subscription testing is unavailable with the prod profile");
+        // Doble interruptor: cobros reales solo con el modo LIVE y la confirmación explícita, siempre juntos.
+        if ((mode == Mode.MERCADO_PAGO_LIVE) != liveConfirmed) {
+            throw new IllegalStateException("Live subscription payments require MERCADO_PAGO_LIVE together with app.subscriptions.live-confirmed=true");
         }
-        if (sellerId <= 0 || applicationId <= 0 || buyerId <= 0 || buyerId == sellerId
-                || !buyerEmail.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+")
-                || webhookSecret.length() < 16 || !validReturnUrl()) {
+        if (!paymentsEnabled()) return;
+        if (mode == Mode.LOCAL_TEST && Arrays.asList(environment.getActiveProfiles()).contains("prod")) {
+            throw new IllegalStateException("The local subscription provider is unavailable with the prod profile");
+        }
+        if (sellerId <= 0 || applicationId <= 0 || webhookSecret.length() < 16) {
+            throw new IllegalStateException("Incomplete subscription provider configuration");
+        }
+        if (mode == Mode.MERCADO_PAGO_LIVE) {
+            // Producción: token productivo, retorno HTTPS público; no existe comprador de prueba.
+            if (token.isBlank() || token.startsWith("TEST-") || returnUrl == null || !"https".equals(returnUrl.getScheme())
+                    || !validReturnUrl()) {
+                throw new IllegalStateException("Invalid live subscription configuration");
+            }
+            return;
+        }
+        if (buyerId <= 0 || buyerId == sellerId || !buyerEmail.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+") || !validReturnUrl()) {
             throw new IllegalStateException("Incomplete subscription testing configuration");
         }
         if (mode == Mode.LOCAL_TEST && !loopback(localApi) || mode == Mode.MERCADO_PAGO_TEST && token.isBlank()) {
@@ -62,6 +76,8 @@ public class SubscriptionSettings {
     public void setAccessEnabled(boolean accessEnabled) { this.accessEnabled = accessEnabled; }
     public void setPaymentsDisabled(boolean paymentsDisabled) { this.paymentsDisabled = paymentsDisabled; }
     Mode mode() { return mode; }
+    /** Cobros reales: las notificaciones y pagos deben traer live_mode=true; en pruebas, live_mode=false. */
+    boolean live() { return mode == Mode.MERCADO_PAGO_LIVE; }
     URI api() { return mode == Mode.LOCAL_TEST ? localApi : URI.create("https://api.mercadopago.com"); }
     String returnUrl(long institutionId) {
         return UriComponentsBuilder.fromUri(returnUrl).replaceQueryParam("institucion", institutionId).build(true).toUriString();
@@ -73,6 +89,7 @@ public class SubscriptionSettings {
     long buyerId() { return buyerId; }
     String buyerEmail() { return buyerEmail; }
     public void setMode(Mode mode) { this.mode = mode; }
+    public void setLiveConfirmed(boolean liveConfirmed) { this.liveConfirmed = liveConfirmed; }
     public void setLocalApi(URI localApi) { this.localApi = localApi; }
     public void setReturnUrl(URI returnUrl) { this.returnUrl = returnUrl; }
     public void setToken(String token) { this.token = token; }

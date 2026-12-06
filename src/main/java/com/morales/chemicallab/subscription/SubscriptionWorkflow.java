@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.morales.chemicallab.subscription.SubscriptionLedger.Contract;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -33,19 +35,37 @@ class SubscriptionWorkflow {
         this.provider = provider;
     }
 
+    /**
+     * Cobros reales: la cuenta vendedora no puede ser de prueba. Si se comprueba lo contrario, el arranque falla;
+     * si Mercado Pago no responde, la comprobación se repite antes de cada alta o cancelación.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    void verifyLiveSeller() {
+        if (!settings.live() || !settings.paymentsEnabled()) return;
+        boolean matches;
+        try {
+            matches = provider.sellerMatches(provider.me());
+        } catch (Unverified ex) {
+            LOG.warn("Live seller verification deferred: Mercado Pago did not answer");
+            return;
+        }
+        if (!matches) throw new IllegalStateException("The configured seller is not a live Mercado Pago Peru account");
+    }
+
     void checkout(long school, long actor) {
+        String payerEmail = ledger.payerEmail(actor);
         var contract = ledger.reserve(school, actor);
         if (contract.sentAt() != null || contract.cancelAt() != null) return;
         try {
-            provider.verifyTestSeller();
+            provider.verifySeller();
         } catch (Unverified ex) {
-            ledger.audit(school, actor, contract.ref(), "TEST_SELLER_UNVERIFIED", null);
+            ledger.audit(school, actor, contract.ref(), "SELLER_UNVERIFIED", null);
             return;
         }
         if (!ledger.claimCreation(contract)) return;
         try {
             var created = provider.create(contract.ref(), contract.institutionId(), contract.plan().name(), contract.plan().monthlyAmount(),
-                    contract.plan().currency());
+                    contract.plan().currency(), contract.firstChargeAt(), payerEmail);
             String id = checkedId(created.path("id").asText());
             observeContract(contract, provider.subscription(id), id);
         } catch (Unverified ex) {
@@ -81,9 +101,69 @@ class SubscriptionWorkflow {
             }
             ledger.reconciliationResult(contract, resolved);
         }
+        for (int i = 0; i < 4; i++) {
+            var batch = ledger.dueChanges();
+            if (batch.isEmpty()) break;
+            var change = batch.get(0);
+            boolean resolved = false;
+            try {
+                resolved = processChange(change);
+            } catch (RuntimeException ex) {
+                LOG.warn("Payment method change reconciliation deferred");
+            }
+            ledger.changeResult(change, resolved);
+        }
+    }
+
+    /**
+     * Cambio de método de pago: nueva autorización en Mercado Pago con primer cobro en la fecha del próximo cobro
+     * vigente. La anterior sigue cobrando hasta que la nueva queda autorizada; recién entonces se cancela.
+     */
+    void changeMethod(long school, long actor) {
+        String payerEmail = ledger.payerEmail(actor);
+        var change = ledger.requestMethodChange(school, actor);
+        if (change.sentAt() != null || change.cancelAt() != null) return;
+        try {
+            provider.verifySeller();
+        } catch (Unverified ex) {
+            ledger.audit(school, actor, null, "SELLER_UNVERIFIED", null);
+            return;
+        }
+        if (!ledger.claimChange(change)) return;
+        try {
+            var created = provider.create(change.ref(), change.institutionId(), change.plan().name(), change.plan().monthlyAmount(),
+                    change.plan().currency(), change.firstChargeAt(), payerEmail);
+            String id = checkedId(created.path("id").asText());
+            observeContract(change, provider.subscription(id), id);
+        } catch (Unverified ex) {
+            ledger.audit(school, actor, null, "METHOD_CHANGE_UNCERTAIN", null);
+        }
+    }
+
+    private boolean processChange(Contract change) {
+        if (change.sentAt() == null) {
+            ledger.closeUnsentChange(change);
+            return true;
+        }
+        String id = change.providerId();
+        if (id == null) {
+            List<String> ids = provider.find(change.ref(), change.plan().name());
+            if (ids.size() != 1) return false;
+            id = ids.get(0);
+        }
+        String status = observeContract(change, provider.subscription(id), id);
+        var current = ledger.change(change.ref());
+        if (current == null || current.closedAt() != null) return true;
+        if (!"cancelled".equals(status) && current.cancelAt() != null) {
+            provider.cancel(id);
+            return "cancelled".equals(observeContract(current, provider.subscription(id), id));
+        }
+        if ("pending".equals(status)) ledger.expireChange(current);
+        return true;
     }
 
     private boolean process(Contract contract) {
+        if (contract.change()) return processChange(contract);
         if (contract.sentAt() == null) {
             ledger.closeUnsent(contract);
             return true;
@@ -104,8 +184,9 @@ class SubscriptionWorkflow {
             return "cancelled".equals(status);
         }
         if (!"pending".equals(status)) {
+            var observed = ledger.contract(contract.ref());
             for (String invoice : provider.invoices("preapproval_id", id, 0)) {
-                observeInvoice(provider.invoice(invoice), invoice, null, contract, id);
+                observeInvoice(provider.invoice(invoice), invoice, null, observed, id);
             }
         }
         return true;
@@ -146,7 +227,9 @@ class SubscriptionWorkflow {
         String reference = node.path("external_reference").asText();
         try {
             UUID ref = UUID.fromString(reference);
-            return ref.toString().equals(reference) ? ledger.contract(ref) : null;
+            if (!ref.toString().equals(reference)) return null;
+            var contract = ledger.contract(ref);
+            return contract != null ? contract : ledger.change(ref);
         } catch (IllegalArgumentException ex) {
             return null;
         }
@@ -157,13 +240,13 @@ class SubscriptionWorkflow {
         var recurring = node.path("auto_recurring");
         String rawStatus = node.path("status").asText();
         String status = "canceled".equals(rawStatus) ? "cancelled" : rawStatus;
+        long payer = node.path("payer_id").asLong();
         require(contract.ref().toString().equals(node.path("external_reference").asText())
                 && node.path("collector_id").asLong() == settings.sellerId()
                 && node.path("application_id").asLong() == settings.applicationId()
-                && !node.path("live_mode").asBoolean(false)
+                && (!node.hasNonNull("live_mode") || node.path("live_mode").asBoolean() == settings.live())
                 && RECURRENCE.contains(status)
-                && (node.path("payer_id").asLong() == settings.buyerId()
-                    || node.path("payer_id").asLong() == 0 && ("pending".equals(status) || "cancelled".equals(status)))
+                && (expectedPayer(contract, payer) || payer == 0 && ("pending".equals(status) || "cancelled".equals(status)))
                 && recurring.path("frequency").asInt() == 1 && "months".equals(recurring.path("frequency_type").asText())
                 && contract.plan().currency().equals(recurring.path("currency_id").asText())
                 && amount(recurring, "transaction_amount", contract.plan().monthlyAmount())
@@ -178,8 +261,47 @@ class SubscriptionWorkflow {
             require(settings.checkoutAllowed(url));
             checkout = url.toString();
         }
-        ledger.observeContract(contract, id, status, version, checkout, time(node, "next_payment_date"));
+        var next = time(node, "next_payment_date");
+        boolean respected = "cancelled".equals(status)
+                || firstChargeRespected(contract.firstChargeAt(), status, node, next, OffsetDateTime.now());
+        Long observedPayer = payer > 0 ? payer : null;
+        if (contract.change()) {
+            // Cambio de método: la autorización nueva solo reemplaza a la anterior si quedó autorizada con la fecha exacta.
+            return ledger.observeChange(contract, id, status, version, respected ? checkout : null, next, observedPayer, respected);
+        }
+        if (!respected) {
+            // Sin checkout expuesto: la autorización se cancela en la reconciliación y nada se cobra antes de la fecha.
+            ledger.observeContract(contract, id, status, version, null, next, observedPayer);
+            ledger.rejectFirstCharge(contract);
+            return status;
+        }
+        ledger.observeContract(contract, id, status, version, checkout, next, observedPayer);
         return status;
+    }
+
+    private boolean expectedPayer(Contract contract, long payer) {
+        if (payer <= 0) return false;
+        if (contract.payer() != null && contract.payer() != payer) return false;
+        return settings.live() || payer == settings.buyerId();
+    }
+
+    /**
+     * Primer cobro diferido (pago preparado en la prueba). Mientras está pendiente, Mercado Pago debe devolver la misma
+     * fecha de inicio solicitada; ya autorizada, el próximo cobro debe ser ese día (o posterior una vez alcanzado).
+     * Se compara el día calendario en Lima porque el proveedor puede normalizar la hora.
+     */
+    static boolean firstChargeRespected(OffsetDateTime first, String status, JsonNode node, OffsetDateTime next,
+                                        OffsetDateTime now) {
+        if (first == null) return true;
+        var earliest = first.atZoneSameInstant(LIMA).toLocalDate();
+        var start = time(node.path("auto_recurring"), "start_date");
+        if (start != null && !start.atZoneSameInstant(LIMA).toLocalDate().equals(earliest)) return false;
+        if ("pending".equals(status)) return start != null;
+        if (next == null) return false;
+        var day = next.atZoneSameInstant(LIMA).toLocalDate();
+        // Antes de la fecha, y sin cuotas cobradas, el próximo cobro debe ser exactamente ese día.
+        boolean charged = node.path("summarized").path("charged_quantity").asInt(0) > 0;
+        return first.isAfter(now) && !charged ? day.equals(earliest) : !day.isBefore(earliest);
     }
 
     private boolean observeInvoice(JsonNode invoice, String invoiceId, String notifiedPayment, Contract known, String knownId) {
@@ -192,6 +314,9 @@ class SubscriptionWorkflow {
             contract = recoverableContract(subscription, subscriptionId);
             if (contract == null) return false;
             observeContract(contract, subscription, subscriptionId);
+            // Un cambio de método aún no activado no tiene facturas propias: se reintenta tras su activación.
+            contract = ledger.contract(contract.ref());
+            if (contract == null) return false;
         }
         require(contract.ref().toString().equals(invoice.path("external_reference").asText())
                 && contract.plan().currency().equals(invoice.path("currency_id").asText())
@@ -202,13 +327,14 @@ class SubscriptionWorkflow {
         String paymentId = invoice.path("payment").path("id").asText("");
         String status = "PENDING";
         OffsetDateTime approved = null;
+        String brand = null, lastFour = null, rejection = null;
         if (notifiedPayment != null) require(notifiedPayment.equals(paymentId));
         if (!paymentId.isBlank()) {
             var payment = provider.payment(paymentId);
             require(paymentId.equals(payment.path("id").asText())
                     && payment.path("collector_id").asLong() == settings.sellerId()
-                    && payment.path("payer").path("id").asLong() == settings.buyerId()
-                    && payment.path("live_mode").isBoolean() && !payment.path("live_mode").asBoolean()
+                    && contract.payer() != null && payment.path("payer").path("id").asLong() == contract.payer()
+                    && payment.path("live_mode").isBoolean() && payment.path("live_mode").asBoolean() == settings.live()
                     && contract.plan().currency().equals(payment.path("currency_id").asText())
                     && amount(payment, "transaction_amount", contract.plan().monthlyAmount())
                     && (!payment.hasNonNull("external_reference")
@@ -221,11 +347,30 @@ class SubscriptionWorkflow {
                 approved = time(payment, "date_approved");
                 require(approved != null);
             }
+            // Solo datos enmascarados: marca del medio y últimos 4 dígitos, si Mercado Pago los devuelve.
+            String method = payment.path("payment_method_id").asText("").toLowerCase(java.util.Locale.ROOT);
+            brand = method.matches("[a-z0-9_]{1,30}") ? method : null;
+            String digits = payment.path("card").path("last_four_digits").asText("");
+            lastFour = digits.matches("[0-9]{4}") ? digits : null;
+            if ("FAILED".equals(status)) rejection = rejectionCategory(payment.path("status_detail").asText(""));
         }
         // Debit date identifies the billing cycle. Late approval cannot invent an extra cycle.
         var end = due.atZoneSameInstant(LIMA).plusMonths(1).toOffsetDateTime();
-        ledger.observeInvoice(contract, invoiceId, paymentId.isBlank() ? null : paymentId, status, version, due, end, approved);
+        ledger.observeInvoice(contract, invoiceId, paymentId.isBlank() ? null : paymentId, status, version, due, end, approved,
+                new SubscriptionLedger.Charge(contract.plan().monthlyAmount(), contract.plan().currency(), brand, lastFour, rejection));
         return true;
+    }
+
+    /** Categoría simple del rechazo (sin texto técnico del emisor) a partir de status_detail de Mercado Pago. */
+    static String rejectionCategory(String detail) {
+        if ("cc_rejected_insufficient_amount".equals(detail)) return "INSUFFICIENT_FUNDS";
+        if (detail.startsWith("cc_rejected_bad_filled")) return "CARD_DATA";
+        if (Set.of("cc_rejected_call_for_authorize", "cc_rejected_card_disabled", "cc_rejected_max_attempts",
+                "cc_rejected_duplicated_payment", "cc_rejected_invalid_installments", "cc_rejected_card_error").contains(detail)) {
+            return "ISSUER_DECLINED";
+        }
+        if (Set.of("cc_rejected_blacklist", "cc_rejected_high_risk", "cc_rejected_fraud").contains(detail)) return "SECURITY";
+        return "OTHER";
     }
 
     private static String paymentStatus(JsonNode payment) {
