@@ -32,6 +32,60 @@ El despliegue previsto para el piloto usa planes gratuitos:
 
 `render.yaml` fija la JVM, el pool de Hikari y los hilos de Tomcat con los valores mínimos medidos en un contenedor de 512 MB, el límite del plan gratuito. Las mediciones están en [docs/software-verde-medicion-2026-12.md](docs/software-verde-medicion-2026-12.md#criterio-28-backend-en-512-mb). En `application-prod.properties`, los valores por omisión de `DB_POOL_*` y `API_DOCS_ENABLED` conservan el comportamiento anterior para otros despliegues.
 
+## Plazos para entornos lentos
+
+Con una cuota de CPU muy baja (el plan gratuito de Render anuncia 0,1 CPU) el kernel estrangula la JVM: el hash Argon2id de un inicio de sesión deja sin CPU a los demás hilos y los plazos de transacción de 2 y 3 s vencen antes de que la base conteste. Como la evidencia de auditoría es obligatoria y falla cerrada, el resultado es una respuesta 503 `AUDIT_UNAVAILABLE` o un 500, aunque la contraseña sea correcta. Los plazos son ahora propiedades con variable de entorno. **Los valores por omisión son exactamente los anteriores**, pensados para una base local.
+
+| Variable de entorno | Propiedad | Por omisión | Medido en 0,1 y 0,25 CPU |
+|---|---|---|---|
+| `APP_TIMEOUT_AUTH_LIMITS_TX_SECONDS` | `app.timeouts.auth-limits-tx-seconds` | 3 | 20 |
+| `APP_TIMEOUT_AUTH_LIMITS_STATEMENT_MS` | `app.timeouts.auth-limits-statement-ms` | 1500 | 15000 |
+| `APP_TIMEOUT_AUTH_LIMITS_LOCK_MS` | `app.timeouts.auth-limits-lock-ms` | 1000 | 10000 |
+| `APP_TIMEOUT_AUDIT_REJECTION_TX_SECONDS` | `app.timeouts.audit-rejection-tx-seconds` | 2 | 15 |
+| `APP_TIMEOUT_AUDIT_REJECTION_LOCK_MS` | `app.timeouts.audit-rejection-lock-ms` | 250 | 5000 |
+| `APP_TIMEOUT_AUDIT_REJECTION_STATEMENT_MS` | `app.timeouts.audit-rejection-statement-ms` | 1500 | 10000 |
+| `APP_TIMEOUT_SESSION_REVALIDATE_SECONDS` | `app.timeouts.session-revalidate-seconds` | 2 | 15 |
+
+Ampliar un plazo no relaja ninguna defensa: no cambia Argon2id, ni la verificación doble, ni los límites de intentos, ni el carácter obligatorio de la auditoría. Solo da más tiempo a la base antes de rendirse.
+
+**Qué se midió** (contenedor `eclipse-temurin:17-jre` con `--memory=512m`, variables de `render.yaml`, `JAVA_TOOL_OPTIONS=-Xmx300m -XX:+UseSerialGC -XX:TieredStopAtLevel=1`, JVM ya arrancada, PostgreSQL 18 local en lugar de Neon; `tools/measure-login-slow.py`). Cinco rondas de 2 y de 3 alumnos que inician sesión a la vez y luego abren la pizarra compartida:
+
+| CPU | Plazos | Inicios de sesión correctos | Mediana / máximo con 2 | Mediana / máximo con 3 | Rondas completas (sesión + pizarra + trazo) |
+|---|---|---|---|---|---|
+| 0,5 | por omisión | 25/25 | 1,0 s / 1,4 s | 1,6 s / 2,6 s | 10/10 |
+| 0,25 | por omisión | 11/25 (14 respuestas 500 de 3,1 a 3,7 s) | 2,3 s / 3,7 s | 3,4 s / 3,7 s | 5/10 |
+| 0,25 | ampliados | 25/25 | 1,8 s / 2,9 s | 3,0 s / 5,9 s | 10/10 |
+| 0,1 | ampliados, 1.ª serie | 25/25 | 5,3 s / 9,2 s | 8,8 s / 14,0 s | 10/10 |
+| 0,1 | ampliados, 2.ª serie | 25/25 | 7,0 s / 12,9 s | 10,3 s / 18,8 s | **0/10**: la pizarra se abrió, pero el trazo del docente no llegó a ningún alumno en 30 s |
+
+Conclusiones: (1) con 0,25 CPU y los plazos por omisión el fallo se reproduce; (2) con los plazos ampliados los inicios de sesión dejan de fallar a 0,25 y a 0,1 CPU; (3) **0,1 CPU no es fiable para una clase**: los inicios de sesión tardan entre 4,7 y 18,8 s y en una de las dos series la entrega en tiempo real falló en todas las rondas (no se determinó la causa); (4) **el mínimo medido que es fiable es 0,25 CPU con los plazos ampliados, y 0,5 CPU con los plazos por omisión**. En 0,1 CPU el arranque en frío tardó 243–255 s.
+
+**No se midió:** Neon real (latencia de red, reanudación del cómputo suspendido), el reparto real de CPU de Render (no documenta si admite ráfagas), tamaños de clase mayores que 3 inicios simultáneos con esta herramienta, ni la suite completa del backend.
+
+Si el servicio queda en 0,1 CPU, usa la columna «Medido» como punto de partida, comprueba en un ensayo con `tools/measure-login-slow.py` o con alumnos reales y espera inicios de sesión de varios segundos. Si no hay margen, el plan de Render con 0,5 CPU es la opción medida como fiable.
+
+### Diagnóstico de un fallo de auditoría
+
+Cuando la evidencia obligatoria no se confirma, el backend registra una línea de aviso con la clase de la excepción, la causa raíz y el SQLSTATE, sin datos del usuario ni de la petición: `Required audit evidence not persisted: exception=... root=... sqlState=...`. `sqlState=none` junto a `TransactionException` indica que venció el plazo de la transacción (falta de CPU), no que la base rechazara la sentencia. Se sigue respondiendo con `AuditUnavailableException`.
+
+### Intentos fallidos por fallos de infraestructura
+
+Los contadores de intentos de inicio de sesión y de cambio de contraseña se reservan y confirman antes de verificar la cuenta. Antes, un 500 o 503 causado por la base o la auditoría dejaba consumido el intento. Ahora, si la petición termina en un fallo de infraestructura (una lista cerrada de excepciones de base de datos, transacción y auditoría), el backend devuelve los contadores que esa misma petición había consumido. Nunca se devuelven con 400, 401, 409 ni 429, ni los de un fallo del propio almacén de contadores. La devolución es de mejor esfuerzo y no abre el límite: si falla, el intento queda consumido como antes.
+
+### Pool de Hikari y la suspensión de Neon
+
+Neon suspende su cómputo tras 5 minutos sin actividad. Los valores de `render.yaml` (`DB_POOL_MIN_IDLE=0`, `DB_POOL_IDLE_TIMEOUT_MS=120000`) hacen que el pool cierre sus conexiones ociosas a los 2 minutos, antes de la suspensión, así que tras ella no quedan conexiones muertas en el pool y la primera petición abre una nueva. Se recomienda mantenerlos. Los valores por omisión del perfil (`min-idle=10`, `idle-timeout=600000`) mantendrían conexiones abiertas más de 5 minutos y podrían entregar una que Neon ya cerró; Hikari la validaría antes de entregarla, pero cada validación fallida cuesta tiempo con la CPU estrangulada.
+
+| Variable | Por omisión | Recomendado en Render + Neon | Razón |
+|---|---|---|---|
+| `DB_POOL_MIN_IDLE` | 10 | 0 (ya en `render.yaml`) | Sin conexiones ociosas que la suspensión pueda dejar muertas. |
+| `DB_POOL_IDLE_TIMEOUT_MS` | 600000 | 120000 (ya en `render.yaml`) | Menor que los 5 min de Neon. |
+| `DB_POOL_MAX_LIFETIME_MS` | 1800000 | sin cambio | No interviene mientras las conexiones ociosas se cierran a los 2 min. |
+| `DB_POOL_KEEPALIVE_MS` | 0 (desactivado) | sin cambio | Un keepalive mantendría despierto el cómputo de Neon y anularía la suspensión que se busca. |
+| `DB_POOL_CONNECTION_TIMEOUT_MS` | 30000 | sin cambio | Cubre la reanudación del cómputo; bajarlo convertiría un arranque lento en un error. |
+
+Estas recomendaciones se deducen de la configuración de Hikari y de lo que documenta Neon; **no se probaron contra un Neon real**, solo contra un PostgreSQL local, que no se suspende.
+
 ## Desarrollo local
 
 Sin variables, el perfil `dev` usa PostgreSQL local y el puerto 8080. Render inyecta `PORT` (10000 por omisión) y la aplicación lo lee con `server.port=${PORT:8080}`.
