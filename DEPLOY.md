@@ -102,6 +102,30 @@ Conclusiones: (1) con 0,25 CPU y los plazos por omisión el fallo se reproduce; 
 
 Si el servicio queda en 0,1 CPU, usa la columna «Medido» como punto de partida, comprueba en un ensayo con `tools/measure-login-slow.py` o con alumnos reales y espera inicios de sesión de varios segundos. Si no hay margen, el plan de Render con 0,5 CPU es la opción medida como fiable.
 
+### Validación de archivos
+
+Cada captura de pizarra que se guarda o se descarga, y cada material que se sube, se valida en un proceso Java aparte. Con 0,1 CPU ese proceso no terminaba en los 15 s fijos y la descarga fallaba aunque la captura estuviera guardada. La validación no se omite ni se guarda en caché; ahora tiene plazo, espera de turno y procesos simultáneos configurables:
+
+| Variable de entorno | Por omisión | Límites | Render a 0,1 CPU (ya en `render.yaml`) |
+|---|---|---|---|
+| `APP_FILE_VALIDATION_TIMEOUT_SECONDS` | 15 | 1-90 | 60 |
+| `APP_FILE_VALIDATION_WAIT_SECONDS` | 10 | 0-30 | 25 |
+| `APP_FILE_VALIDATION_SLOTS` | 2 | 1-4 | 1 |
+
+Un valor fuera de los límites impide arrancar. Con un solo proceso a la vez no se duplica la memoria. Quienes piden a la vez la misma captura comparten la validación en curso. Si el turno no llega o el proceso no termina, la respuesta es 503 y la pantalla reintenta; el archivo nunca se entrega sin validar. El aviso del registro es `File validation did not finish: ...`.
+
+**Qué se midió** (contenedor de 512 MB sin swap, `-Xmx300m -XX:+UseSerialGC -XX:TieredStopAtLevel=1`, 0,1 CPU, captura de 2400×1500, PostgreSQL 18 local):
+
+| Caso | Antes | Ahora |
+|---|---|---|
+| Una descarga (3 seguidas) | 3 de 3 fallan: 400 a los 15,5-16,8 s | 3 de 3 correctas en 9,6-10,5 s |
+| Docente y 2 alumnas, misma captura | fallan las 3 (400 y 503) | correctas en 16,5-16,8 s |
+| Finalizar una pizarra | 400 a los 17,5 s | correcto en 15,3 s |
+| Pico de memoria, capturas normales | 425 MB | 437 MB |
+| Pico de memoria, imagen de 16 MP (rechazada) | no llegó a procesarse | 485 MB |
+
+Con la máquina de medición cargada, cada descarga tardó 17,7-26,3 s y, de tres capturas **distintas** pedidas a la vez, una recibió 503 a los 32 s. El margen de memoria con una imagen de 16 MP es de solo 27 MB. Bajar el montón a `-Xmx160m` apenas lo mejora (475 MB), por lo que no se recomienda. No se midió en Render ni contra Neon.
+
 ### Diagnóstico de un fallo de auditoría
 
 Cuando la evidencia obligatoria no se confirma, el backend registra una línea de aviso con la clase de la excepción, la causa raíz y el SQLSTATE, sin datos del usuario ni de la petición: `Required audit evidence not persisted: exception=... root=... sqlState=...`. `sqlState=none` junto a `TransactionException` indica que venció el plazo de la transacción (falta de CPU), no que la base rechazara la sentencia. Se sigue respondiendo con `AuditUnavailableException`.

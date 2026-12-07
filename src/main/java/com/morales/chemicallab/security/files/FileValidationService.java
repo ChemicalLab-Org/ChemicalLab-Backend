@@ -1,26 +1,58 @@
 package com.morales.chemicallab.security.files;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpStatus;
 
 import java.io.*;
 import java.nio.file.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 
-/** Untrusted parsers run outside the API heap, with no waiting queue and a killable deadline. */
+/**
+ * Untrusted parsers run outside the API heap, with a killable deadline and a short bounded wait for a turn.
+ * A caller that holds a database transaction never waits: queueing there would drain the connection pool.
+ */
 @Service
 public class FileValidationService {
     public static final int MATERIAL_BYTES = 10 * 1024 * 1024;
     public static final int SNAPSHOT_BYTES = 5 * 1024 * 1024;
-    private static final Semaphore SLOTS = new Semaphore(2);
+    /** HTTP threads that may be parked here at once; the rest are told to retry, so the API keeps answering. */
+    static final int MAX_WAITING = 12;
+    /** The worker exits with this status only after it examined the file and refused it. */
+    static final int REJECTED = 2;
+    private static final Logger LOG = LoggerFactory.getLogger(FileValidationService.class);
     private static final Map<String, String> TYPES = Map.of(
             "pdf", "application/pdf", "ppt", "application/vnd.ms-powerpoint",
             "pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             "png", "image/png", "jpg", "image/jpeg", "jpeg", "image/jpeg");
+
+    private final int timeoutSeconds;
+    private final int waitSeconds;
+    private final Semaphore slots;
+    private final Semaphore waiting = new Semaphore(MAX_WAITING);
+    private final ConcurrentMap<String, CompletableFuture<ValidatedFile>> running = new ConcurrentHashMap<>();
+
+    public FileValidationService() { this(15, 10, 2); }
+
+    @Autowired
+    public FileValidationService(@Value("${app.file-validation.timeout-seconds:15}") int timeoutSeconds,
+                                 @Value("${app.file-validation.wait-seconds:10}") int waitSeconds,
+                                 @Value("${app.file-validation.slots:2}") int slots) {
+        if (timeoutSeconds < 1 || timeoutSeconds > 90 || waitSeconds < 0 || waitSeconds > 30 || slots < 1 || slots > 4)
+            throw new IllegalArgumentException("app.file-validation: timeout-seconds 1-90, wait-seconds 0-30, slots 1-4");
+        this.timeoutSeconds = timeoutSeconds;
+        this.waitSeconds = waitSeconds;
+        this.slots = new Semaphore(slots, true);
+    }
 
     public ValidatedFile material(MultipartFile file) { return upload(file, MATERIAL_BYTES, false); }
     public ValidatedFile schoolDocument(MultipartFile file) {
@@ -61,12 +93,51 @@ public class FileValidationService {
         if (bytes == null) throw invalid();
         checkLength(bytes.length, limit);
         // Infer the candidate from bytes in the worker, independently of stale metadata/name.
-        return validate(bytes, imageOnly ? "image" : "auto", safeName(name), limit);
+        String candidate = imageOnly ? "image" : "auto";
+        return TransactionSynchronizationManager.isActualTransactionActive()
+                ? validate(bytes, candidate, safeName(name), limit)
+                : shared(bytes, candidate, safeName(name), limit);
+    }
+
+    /**
+     * A class opening the same capture joins the validation of those exact bytes that is still running. Nothing is
+     * remembered afterwards: every download is covered by a validation that finished after it was requested.
+     */
+    private ValidatedFile shared(byte[] bytes, String candidate, String name, int limit) {
+        String key = candidate + ':' + name + ':' + sha256(bytes);
+        var mine = new CompletableFuture<ValidatedFile>();
+        var current = running.putIfAbsent(key, mine);
+        if (current == null) {
+            try {
+                var result = validate(bytes, candidate, name, limit);
+                mine.complete(result);
+                return result;
+            } catch (RuntimeException | Error failure) {
+                mine.completeExceptionally(failure);
+                throw failure;
+            } finally { running.remove(key, mine); }
+        }
+        if (!waiting.tryAcquire()) throw busy();
+        try { return current.get(waitSeconds + timeoutSeconds + 5L, TimeUnit.SECONDS); }
+        catch (TimeoutException ex) { throw busy(); }
+        catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw busy(); }
+        catch (ExecutionException ex) {
+            if (ex.getCause() instanceof ResponseStatusException) throw busy();
+            throw invalid();
+        } finally { waiting.release(); }
+    }
+
+    private void turn() {
+        if (slots.tryAcquire()) return;
+        if (waitSeconds == 0 || TransactionSynchronizationManager.isActualTransactionActive() || !waiting.tryAcquire()) throw busy();
+        try { if (!slots.tryAcquire(waitSeconds, TimeUnit.SECONDS)) throw busy(); }
+        catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw busy(); }
+        finally { waiting.release(); }
     }
 
     private ValidatedFile validate(byte[] bytes, String candidate, String name, int limit) {
-        if (!SLOTS.tryAcquire()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
-                "La validación de archivos está ocupada. Intenta nuevamente.");
+        turn();
+        long started = System.nanoTime();
         Path directory = null;
         Process child = null;
         try {
@@ -82,7 +153,10 @@ public class FileValidationService {
             builder.environment().keySet().removeIf(key -> !Set.of("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH")
                     .contains(key.toUpperCase(Locale.ROOT)));
             child = builder.start();
-            if (!child.waitFor(15, TimeUnit.SECONDS) || child.exitValue() != 0) throw invalid();
+            if (!child.waitFor(timeoutSeconds, TimeUnit.SECONDS)) throw unfinished("timeout", started);
+            // Any other status means the process died (memory, start-up), not that the file was examined.
+            if (child.exitValue() == REJECTED) throw invalid();
+            if (child.exitValue() != 0) throw unfinished("exit " + child.exitValue(), started);
             long size = Files.size(output);
             if (size > limit + 256L || size < 5) throw invalid();
             try (DataInputStream result = new DataInputStream(Files.newInputStream(output))) {
@@ -101,8 +175,8 @@ public class FileValidationService {
                 String stem = dot > 0 ? name.substring(0, dot) : name;
                 return new ValidatedFile(normalized, detected, stem + "." + ext);
             }
-        } catch (IOException ex) { throw invalid(); }
-        catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw invalid(); }
+        } catch (IOException ex) { throw unfinished(ex.getClass().getSimpleName(), started); }
+        catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw unfinished("interrupted", started); }
         finally {
             if (child != null && child.isAlive()) {
                 child.destroyForcibly();
@@ -114,14 +188,16 @@ public class FileValidationService {
                     try { Files.deleteIfExists(path); } catch (IOException ex) { path.toFile().deleteOnExit(); }
                 }
             }
-            SLOTS.release();
+            slots.release();
         }
     }
 
     List<String> workerCommand() throws IOException {
         String javaExecutable = Path.of(System.getProperty("java.home"), "bin",
                 System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java").toString();
-        var command = new ArrayList<>(List.of(javaExecutable, "-Xmx192m", "-XX:MaxMetaspaceSize=96m", "-Xss512k", "-Djava.awt.headless=true"));
+        var command = new ArrayList<>(List.of(javaExecutable, "-Xmx192m", "-XX:MaxMetaspaceSize=96m", "-Xss512k",
+                // A process this short never repays the second compiler or a parallel collector.
+                "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-Djava.awt.headless=true"));
         File source = new org.springframework.boot.system.ApplicationHome(FileValidationService.class).getSource();
         if (source != null && source.isFile() && source.getName().endsWith(".jar")) {
             command.addAll(List.of("-jar", source.getAbsolutePath(), "--file-validation-worker"));
@@ -132,6 +208,20 @@ public class FileValidationService {
         return command;
     }
 
+    /** The file was not approved, so it is never delivered or stored; the caller may retry. No user data in the log. */
+    private static ResponseStatusException unfinished(String reason, long started) {
+        LOG.warn("File validation did not finish: {} after {} ms", reason, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                "No se pudo terminar de validar el archivo. Intenta nuevamente en unos segundos.");
+    }
+    private static ResponseStatusException busy() {
+        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                "La validación de archivos está ocupada. Intenta nuevamente.");
+    }
+    private static String sha256(byte[] bytes) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
+        catch (NoSuchAlgorithmException ex) { throw new IllegalStateException(ex); }
+    }
     static void checkLength(long length, int limit) {
         if (length <= 0) throw invalid();
         if (length > limit) throw new IllegalArgumentException("El archivo supera el tamaño máximo permitido ("
