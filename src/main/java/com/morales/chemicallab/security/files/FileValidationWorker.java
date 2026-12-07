@@ -50,7 +50,7 @@ public final class FileValidationWorker {
             }
         } catch (Throwable failure) {
             // No parser messages, user bytes, local paths or filenames in output/logs.
-            System.exit(2);
+            System.exit(FileValidationService.REJECTED);
         }
     }
 

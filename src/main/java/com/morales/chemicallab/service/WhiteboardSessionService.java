@@ -492,12 +492,18 @@ public class WhiteboardSessionService {
     }
 
     WhiteboardSnapshotDownload requireSnapshot(WhiteboardSession session) {
+        var stored = storedSnapshot(session);
+        var validated = fileValidationService.historical(stored.data(), stored.contentType(), stored.fileName(), true);
+        return new WhiteboardSnapshotDownload(validated.data(), validated.contentType(), validated.fileName());
+    }
+
+    /** Los bytes guardados, todavía SIN validar: quien los pida debe pasarlos por {@code historical} antes de entregarlos. */
+    WhiteboardSnapshotDownload storedSnapshot(WhiteboardSession session) {
         if (!session.hasSnapshot()) {
             throw new EntityNotFoundException("La sesión no tiene una captura final disponible.");
         }
-        var validated = fileValidationService.historical(session.getFinalSnapshotData(),
-                session.getFinalSnapshotContentType(), session.getFinalSnapshotFileName(), true);
-        return new WhiteboardSnapshotDownload(validated.data(), validated.contentType(), validated.fileName());
+        return new WhiteboardSnapshotDownload(session.getFinalSnapshotData(),
+                session.getFinalSnapshotContentType(), session.getFinalSnapshotFileName());
     }
 
     record SnapshotData(byte[] bytes, String contentType, String fileName) {

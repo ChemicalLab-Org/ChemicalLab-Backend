@@ -6,6 +6,7 @@ import com.morales.chemicallab.repository.*;
 import com.morales.chemicallab.security.SessionPrincipal;
 import com.morales.chemicallab.security.WhiteboardScope;
 import com.morales.chemicallab.security.WhiteboardScope.Target;
+import com.morales.chemicallab.security.files.FileValidationService;
 import com.morales.chemicallab.validation.InputValidation;
 import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
@@ -56,6 +57,7 @@ public class InstitutionalWhiteboardService {
     private final WhiteboardDrawEventService drawing;
     private final WhiteboardBroadcastService broadcast;
     private final AuditLogWriter audit;
+    private final FileValidationService files;
 
     public QueryPage<WhiteboardSessionResponse> teacherBoards(SessionPrincipal actor, WhiteboardScope scope, int page, int size) {
         require(scope.teacher());
@@ -133,13 +135,22 @@ public class InstitutionalWhiteboardService {
         });
     }
 
+    /**
+     * The worker can take many seconds on a small host, so it runs between two short transactions instead of holding
+     * a connection, the board lock and the 30 s budget of one. Access is checked again before the bytes leave.
+     */
     public WhiteboardSnapshotDownload snapshot(SessionPrincipal actor, Target target) {
-        return unit(actor, target.scope(), null, member -> {
-            var board = board(target, false);
-            require(board.getStatus() == CLOSED);
-            if (!target.scope().teacher()) require(participant(board, actor.userId()) != null);
-            return projection.requireSnapshot(board);
-        });
+        var stored = unit(actor, target.scope(), null, member -> projection.storedSnapshot(closedBoard(actor, target)));
+        var validated = files.historical(stored.data(), stored.contentType(), stored.fileName(), true);
+        unit(actor, target.scope(), null, member -> closedBoard(actor, target));
+        return new WhiteboardSnapshotDownload(validated.data(), validated.contentType(), validated.fileName());
+    }
+
+    private WhiteboardSession closedBoard(SessionPrincipal actor, Target target) {
+        var board = board(target, false);
+        require(board.getStatus() == CLOSED);
+        if (!target.scope().teacher()) require(participant(board, actor.userId()) != null);
+        return board;
     }
 
     public WhiteboardStudentSessionResponse join(SessionPrincipal actor, Target target, UUID id) {
@@ -250,17 +261,20 @@ public class InstitutionalWhiteboardService {
     public WhiteboardSessionResponse close(SessionPrincipal actor, Target target, UUID id, long revision, MultipartFile file) {
         var scope = target.scope();
         require(scope.teacher());
+        // Authorize before spending the worker, then validate with no transaction open. The write authorizes again.
+        // Only the id is read here: an entity loaded now would be stale when the revision is compared below.
+        unit(actor, scope, null, membership -> locate(target, false));
+        var snapshot = files.snapshot(file);
         return unit(actor, scope, id, membership -> {
             var board = board(target, true);
-            var snapshot = projection.validateSnapshot(file);
-            String hash = hash(scope, List.of(target.board(), revision, snapshot.fileName(), sha256(snapshot.bytes())));
+            String hash = hash(scope, List.of(target.board(), revision, snapshot.fileName(), sha256(snapshot.data())));
             if (replay(actor, scope, id, target.board(), Action.CLOSE, hash) != null) return summary(board);
             if (board.getStatus() == CLOSED || board.getStateRevision() != revision) throw conflict();
             begin(actor, scope, membership, id, target.board(), Action.CLOSE, hash);
-            board.setFinalSnapshotData(snapshot.bytes());
+            board.setFinalSnapshotData(snapshot.data());
             board.setFinalSnapshotContentType(snapshot.contentType());
             board.setFinalSnapshotFileName(snapshot.fileName());
-            board.setFinalSnapshotSize((long) snapshot.bytes().length);
+            board.setFinalSnapshotSize((long) snapshot.data().length);
             board.setStatus(CLOSED);
             board.setClosedAt(LocalDateTime.now());
             board.setClosedBy(actor.username());
@@ -312,6 +326,10 @@ public class InstitutionalWhiteboardService {
     }
 
     private WhiteboardSession board(Target target, boolean writing) {
+        return boards.findById(locate(target, writing)).orElseThrow(EvaluationRuntime::denied);
+    }
+
+    private Long locate(Target target, boolean writing) {
         var scope = target.scope();
         var matching = jdbc.queryForList("""
             select b.id from board_runtime.boards s join whiteboard_sessions b on b.id=s.board_id
@@ -319,7 +337,7 @@ public class InstitutionalWhiteboardService {
             """ + (writing ? " for update of b" : " for share of b"), Long.class,
             scope.institution(), scope.clazz(), target.board());
         require(matching.size() == 1);
-        return boards.findById(matching.get(0)).orElseThrow(EvaluationRuntime::denied);
+        return matching.get(0);
     }
 
     private WhiteboardParticipant participant(WhiteboardSession board, long account) {

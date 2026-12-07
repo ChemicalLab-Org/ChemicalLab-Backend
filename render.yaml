@@ -31,6 +31,13 @@ services:
         value: "120000"
       - key: HTTP_MAX_THREADS
         value: "32"
+      # Validación de capturas y materiales con 0,1 CPU: DEPLOY.md, «Validación de archivos».
+      - key: APP_FILE_VALIDATION_TIMEOUT_SECONDS
+        value: "60"
+      - key: APP_FILE_VALIDATION_WAIT_SECONDS
+        value: "25"
+      - key: APP_FILE_VALIDATION_SLOTS
+        value: "1"
       - key: API_DOCS_ENABLED
         value: "false"
       - key: SPRING_JPA_HIBERNATE_DDL_AUTO
