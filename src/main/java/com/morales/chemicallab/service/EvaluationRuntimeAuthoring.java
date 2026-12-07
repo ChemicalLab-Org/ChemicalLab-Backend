@@ -7,8 +7,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.morales.chemicallab.entity.*;
 import com.morales.chemicallab.security.SessionPrincipal;
 import jakarta.persistence.EntityManager;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -21,6 +23,7 @@ import static com.morales.chemicallab.service.InstitutionalEvaluationAuthoringSe
 
 @Service
 public class EvaluationRuntimeAuthoring {
+    private static final String ATTEMPTS = "ATTEMPTS_NEW_AUTHORING";
     private static final String ASSIGN = "ASSIGN_NEW_DELIVERY";
     private static final String CURRENT_RECIPIENTS = """
         with t as (select statement_timestamp() at)
@@ -49,6 +52,56 @@ public class EvaluationRuntimeAuthoring {
         this.entities = entities;
     }
 
+    /** El límite vive en la evaluación, no en la revisión: el del contenido guardado es solo el que tenía al escribirse. */
+    AttemptsLimit attempts(SessionPrincipal actor, Scope scope, UUID operation, int max) {
+        return runtime.unit(actor, scope.institutionId(), scope.evaluationId(), true, operation, () -> {
+            var revision = revision(latest(scope));
+            Rights rights = runtime.rights(actor, scope.institutionId(), scope.classId());
+            authorizeLimit(actor, scope, revision, rights);
+            String request = runtime.encode(new AttemptsRequest(scope, max));
+            var replay = runtime.replay(actor,scope.institutionId(),scope.classId(),operation,ATTEMPTS,request,AttemptsLimit.class);
+            if (replay!=null) return replay;
+            if (runtime.archived(scope.evaluationId())) throw rejected("La evaluación está archivada: ya no admite cambios.");
+            runtime.begin(actor,scope.institutionId(),scope.classId(),scope.evaluationId(),operation,ATTEMPTS,request);
+            String change = limit(scope,revision,max);
+            var result = new AttemptsLimit(operation,scope.evaluationId(),max);
+            seal(actor,ATTEMPTS,ATTEMPTS+change,LogEventType.EVALUATION_UPDATED,scope.evaluationId(),operation,result);
+            authorizeLimit(actor, scope, revision, runtime.rights(actor, scope.institutionId(), scope.classId()));
+            return result;
+        });
+    }
+
+    private Scope latest(Scope scope) {
+        var ids = jdbc.queryForList("""
+            select id from evaluation_runtime.revisions where resource_id=? and institution_id=? order by revision_number desc limit 1
+            """,Long.class,scope.evaluationId(),scope.institutionId());
+        require(ids.size()==1);
+        return new Scope(scope.institutionId(),scope.classId(),scope.evaluationId(),ids.get(0));
+    }
+
+    /** Afecta de inmediato a lo ya publicado: editar borradores no basta, hace falta también poder publicar. */
+    private void authorizeLimit(SessionPrincipal actor, Scope scope, Revision revision, Rights rights) {
+        authorize(actor,scope,revision,"EDIT_DRAFT",rights);
+        authorize(actor,scope,revision,"PUBLISH",rights);
+    }
+
+    /** Devuelve el cambio para la auditoría; vacío si el límite ya era ese. La evaluación está bloqueada por la unidad. */
+    private String limit(Scope scope, Revision revision, int max) {
+        if (max==revision.maxAttempts()) return "";
+        int used = jdbc.queryForObject("""
+            select coalesce(max(used),0) from (select count(*) used from evaluation_runtime.attempts
+              where resource_id=? group by account_id) ledger
+            """,Integer.class,scope.evaluationId());
+        if (max<used) throw rejected("No puedes bajar de "+used+(used==1 ? " intento" : " intentos")
+            +": es lo que ya usó al menos una estudiante.");
+        jdbc.update("update evaluation_runtime.resources set max_attempts=? where id=?",max,scope.evaluationId());
+        return " max_attempts "+revision.maxAttempts()+"->"+max;
+    }
+
+    private static ResponseStatusException rejected(String message) {
+        return new ResponseStatusException(HttpStatus.CONFLICT, message);
+    }
+
     /** Contenido de una revisión en borrador o publicada, solo lectura, para quien puede editar la evaluación. */
     Draft content(SessionPrincipal actor, Scope scope) {
         return runtime.unit(actor, scope.institutionId(), scope.evaluationId(), false, null, () -> {
@@ -56,6 +109,7 @@ public class EvaluationRuntimeAuthoring {
             require(revision.status().equals("DRAFT") || revision.status().equals("PUBLISHED"));
             authorize(actor, scope, revision, "EDIT_DRAFT");
             ObjectNode payload = EvaluationAuthoringContent.draftView((ObjectNode) parse(revision.payload()));
+            ((ObjectNode) payload.path("resource")).put("max_attempts", revision.maxAttempts());
             return new Draft(scope.evaluationId(), revision.id(), revision.parent(), revision.number(), revision.version(),
                 json.convertValue(payload, new TypeReference<>() {}));
         });
@@ -67,6 +121,7 @@ public class EvaluationRuntimeAuthoring {
             require(revision.status().equals("DRAFT"));
             authorize(actor, scope, revision, "EDIT_DRAFT");
             ObjectNode payload = EvaluationAuthoringContent.draftView((ObjectNode) parse(revision.payload()));
+            ((ObjectNode) payload.path("resource")).put("max_attempts", revision.maxAttempts());
             return new Draft(scope.evaluationId(), revision.id(), revision.parent(), revision.number(), revision.version(),
                 json.convertValue(payload, new TypeReference<>() {}));
         });
@@ -93,6 +148,7 @@ public class EvaluationRuntimeAuthoring {
 
             long evaluation;
             long revisionId;
+            String limit = "";
             if (create) {
                 evaluation = jdbc.queryForObject("""
                     insert into evaluation_runtime.resources(institution_id,origin_class_id,author_account_id,author_membership_id,max_attempts)
@@ -102,6 +158,11 @@ public class EvaluationRuntimeAuthoring {
                 revisionId = insertRevision(evaluation,scope.institutionId(),null,1,command.payload().toString());
             } else {
                 evaluation = scope.evaluationId();
+                if (command.payload()!=null) {
+                    int max = command.payload().path("resource").path("max_attempts").intValue();
+                    if (max!=revision.maxAttempts()) authorizeLimit(actor,scope,revision,rights);
+                    limit = limit(scope,revision,max);
+                }
                 revisionId = change(action, command, scope, revision);
             }
 
@@ -114,7 +175,7 @@ public class EvaluationRuntimeAuthoring {
             };
             var result = new Receipt(command.key(),evaluation,revisionId,updated.parent(),updated.number(),
                 updated.version(),updated.status(),updated.published());
-            seal(actor,kind,type,evaluation,command.key(),result);
+            seal(actor,kind,kind+limit,type,evaluation,command.key(),result);
             authorize(actor,updatedScope,updated,faculty);
             return result;
         });
@@ -153,7 +214,7 @@ public class EvaluationRuntimeAuthoring {
             require(admitted==expected);
             var result = new InstitutionalEvaluationAssignmentService.Receipt(operation,scope.evaluationId(),scope.revisionId(),delivery,
                 1,start,due,admitted);
-            seal(actor,ASSIGN,LogEventType.EVALUATION_ASSIGNED,scope.evaluationId(),operation,result);
+            seal(actor,ASSIGN,ASSIGN,LogEventType.EVALUATION_ASSIGNED,scope.evaluationId(),operation,result);
             authorize(actor,scope,revision,"ASSIGN");
             verifyEpisodes(scope,ids,expected);
             if (!runtime.now().isBefore(due) || rootClosed(scope.evaluationId(),delivery)) throw conflict();
@@ -181,11 +242,11 @@ public class EvaluationRuntimeAuthoring {
             if (!revision.status().equals("PUBLISHED") || Boolean.TRUE.equals(jdbc.queryForObject("""
                 select exists(select 1 from evaluation_runtime.revisions where resource_id=? and revision_number>?)
                 """,Boolean.class,scope.evaluationId(),revision.number()))) throw conflict();
-            return insertRevision(scope.evaluationId(),scope.institutionId(),revision.id(),revision.number()+1,revision.payload());
+            return insertRevision(scope.evaluationId(),scope.institutionId(),revision.id(),revision.number()+1,
+                command.payload()==null ? revision.payload() : command.payload().toString());
         }
         if (!revision.status().equals("DRAFT")) throw conflict();
         if (action==Action.EDIT) {
-            if (command.payload().path("resource").path("max_attempts").intValue()!=revision.maxAttempts()) throw conflict();
             jdbc.update("update evaluation_runtime.revisions set payload=?::jsonb,version=version+1 where id=?",
                 command.payload().toString(), revision.id());
         } else {
@@ -233,10 +294,10 @@ public class EvaluationRuntimeAuthoring {
             """,Boolean.class,scope.evaluationId(),scope.institutionId(),rights.membership(),faculty)));
     }
 
-    private void seal(SessionPrincipal actor,String action,LogEventType type,long evaluation,UUID id,Object result) {
+    private void seal(SessionPrincipal actor,String action,String description,LogEventType type,long evaluation,UUID id,Object result) {
         var event = SystemLog.builder().category(LogCategory.EVALUATION).eventType(type).severity(LogSeverity.INFO)
             .actorUserId(actor.userId()).actorRole(actor.role()).targetType("ContextResolution").targetId(evaluation)
-            .action(action).description(action).outcome("SUCCESS").correlationId(id).build();
+            .action(action).description(description).outcome("SUCCESS").correlationId(id).build();
         audit.persist(event);
         entities.flush();
         jdbc.execute("set local synchronous_commit=on");
@@ -251,5 +312,6 @@ public class EvaluationRuntimeAuthoring {
         }
     }
 
+    private record AttemptsRequest(Scope scope,int maxAttempts) {}
     private record AuthoringRequest(Scope scope,Action action,Long version,JsonNode payload) {}
 }
