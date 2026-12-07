@@ -38,6 +38,7 @@ public class InstitutionalEvaluationAuthoringService {
                           long version, String status, Instant publishedAt) {}
     public record Draft(long evaluationId, long revisionId, Long parentRevisionId, int revisionNumber, long version,
                         Map<String,Object> payload) {}
+    public record AttemptsLimit(UUID operationId, long evaluationId, int maxAttempts) {}
     record Member(long id, boolean assigned) {}
     record DraftFaculties(boolean edit, boolean publish) {}
     private record Resource(long id, long author, long authorMembership, int maxAttempts) {}
@@ -93,10 +94,22 @@ public class InstitutionalEvaluationAuthoringService {
         return runtime.installed() ? nativeAuthoring.content(actor, scope) : read(actor, scope);
     }
 
+    /** Cambia solo el límite de intentos: se aplica de inmediato, sin tocar ni crear revisiones. */
+    public AttemptsLimit attempts(SessionPrincipal actor, Scope scope, byte[] body) {
+        if (!runtime.installed()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Operación no habilitada.");
+        JsonNode input = input(body);
+        if (input == null || !input.isObject() || input.size() != 2) throw invalid();
+        JsonNode max = input.path("maxAttempts");
+        if (!max.isIntegralNumber() || !max.canConvertToInt() || max.intValue() < 1 || max.intValue() > 10)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Los intentos máximos deben ser un número entre 1 y 10.");
+        return nativeAuthoring.attempts(actor, scope, operation(input), max.intValue());
+    }
+
     public Receipt write(SessionPrincipal actor, Scope scope, Action action, byte[] body) {
         if (runtime.installed()) return nativeAuthoring.write(actor, scope, action, command(action,input(body)));
         return unit(actor, true, ctl -> {
             Command command = command(action, input(body));
+            if (action == Action.SUCCESSOR && command.payload() != null) throw invalid();
             Member member = member(actor, scope);
             boolean creating = action == Action.CREATE;
             String faculty = action == Action.PUBLISH ? "PUBLISH" : "EDIT_DRAFT";
@@ -397,19 +410,25 @@ public class InstitutionalEvaluationAuthoringService {
     }
 
     private Command command(Action action, JsonNode body) {
-        Set<String> fields = switch (action) {
+        // Una sucesora puede nacer ya con su contenido: así un cambio rechazado no deja un borrador sin editar.
+        Set<String> fields = switch (action == Action.SUCCESSOR && body != null && body.has("payload") ? Action.EDIT : action) {
             case CREATE -> Set.of("operationId", "payload");
             case EDIT -> Set.of("operationId", "expectedVersion", "payload");
             case PUBLISH, SUCCESSOR -> Set.of("operationId", "expectedVersion");
         };
         if (body == null || !body.isObject() || body.size() != fields.size()) throw invalid();
         for (String key : fields) if (!body.hasNonNull(key)) throw invalid();
-        JsonNode id = body.path("operationId");
-        if (!id.isTextual() || !id.asText().matches("(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) throw invalid();
+        UUID id = operation(body);
         JsonNode version = body.path("expectedVersion");
         if (action != Action.CREATE && (!version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() <= 0)) throw invalid();
-        return new Command(UUID.fromString(id.asText()), action == Action.CREATE ? null : version.longValue(),
+        return new Command(id, action == Action.CREATE ? null : version.longValue(),
             fields.contains("payload") ? EvaluationAuthoringContent.input(body.get("payload")) : null);
+    }
+
+    private static UUID operation(JsonNode body) {
+        JsonNode id = body.path("operationId");
+        if (!id.isTextual() || !id.asText().matches("(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) throw invalid();
+        return UUID.fromString(id.asText());
     }
 
     private String request(String ctl, SessionPrincipal actor, Scope scope, Action action, Command command) {

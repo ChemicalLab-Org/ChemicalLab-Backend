@@ -370,6 +370,14 @@ comportamiento histórico**, de modo que las evaluaciones existentes no cambian.
 | Límite de intentos | `maxAttempts` | `1` | Intentos permitidos por estudiante (1 a 10). |
 | Tiempo máximo | `timeLimitMinutes` | `null` (sin límite) | Minutos para resolver (1 a 240) desde el inicio del intento. |
 
+> **Cambiar los intentos de una evaluación institucional (dic 2026).**
+> `PUT /api/institutions/{i}/classes/{c}/evaluation-authoring/NEW/v1/evaluations/{id}/attempts-limit` con
+> `{operationId, maxAttempts}` cambia el límite aunque la evaluación esté publicada, rendida y con la corrección vista.
+> Entre 1 y 10, nunca por debajo de los intentos ya usados por una estudiante (409). Rige de inmediato para lo ya
+> entregado, no crea revisiones, conserva intentos y notas, y queda auditado como `ATTEMPTS_NEW_AUTHORING`. Si sube, la
+> corrección puede volver a bloquearse hasta que el grupo termine o venza el plazo. No amplía el plazo: con la entrega
+> vencida hace falta una evaluación nueva. Requiere el contrato `db/runtime/attempts-v1.sql`.
+
 ### Orden de preguntas por intento y flujo secuencial
 
 Al **iniciar** el intento, el backend fija el orden de las preguntas y lo guarda en

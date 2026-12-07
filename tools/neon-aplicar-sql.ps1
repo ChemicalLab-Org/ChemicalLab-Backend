@@ -26,7 +26,7 @@ if (-not $env:PGSSLMODE) { $env:PGSSLMODE = 'require' }
 $security = @('security/t07b-storage.sql', 'security/t08-audit.sql')
 $runtime = 'evaluation-v1', 'content-v1', 'board-v1', 'administration-v1', 'administration-v2', 'agreements-v1', 'agreements-v2',
     'subscriptions-v1', 'subscriptions-v2', 'administration-v3', 'administration-v4', 'administration-v5', 'closures-v1',
-    'traces-v1', 'subscriptions-v3' | ForEach-Object { "db/runtime/$_.sql" }
+    'traces-v1', 'subscriptions-v3', 'attempts-v1' | ForEach-Object { "db/runtime/$_.sql" }
 
 function Invoke-Psql([string[]]$Arguments) {
     $output = & $Psql -X -w -q -v ON_ERROR_STOP=1 @Arguments 2>&1

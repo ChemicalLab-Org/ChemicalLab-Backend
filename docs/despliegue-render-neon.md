@@ -56,7 +56,7 @@ El script:
 
 1. Comprueba que la base esté vacía o preparada por él mismo.
 2. Arranca el JAR en local con `ddl-auto=update` contra Neon para crear las tablas. Se detiene en el punto de migración esperado, porque faltan los contratos de auditoría y almacenamiento.
-3. Aplica con `tools/neon-aplicar-sql.ps1`, en este orden, `security/t07b-storage.sql`, `security/t08-audit.sql` y los quince contratos de `db/runtime`, de `evaluation-v1` a `subscriptions-v3`. Guarda cada archivo con su SHA-256 en `deploy_ledger.applied`.
+3. Aplica con `tools/neon-aplicar-sql.ps1`, en este orden, `security/t07b-storage.sql`, `security/t08-audit.sql` y los dieciséis contratos de `db/runtime`, de `evaluation-v1` a `attempts-v1`. Guarda cada archivo con su SHA-256 en `deploy_ledger.applied`.
 4. Publica el catálogo de acuerdos con `tools/publish-local-agreements.py`.
 5. Arranca el JAR con `ddl-auto=validate` para crear el administrador con contraseña temporal y le da autoridad de plataforma.
 6. Muestra el estado y retira `CL_ADMIN_PASSWORD` de la sesión.

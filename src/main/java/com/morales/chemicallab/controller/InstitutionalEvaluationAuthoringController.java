@@ -40,6 +40,12 @@ public class InstitutionalEvaluationAuthoringController {
         return result(authoring.write(actor, new Scope(institutionId, classId, evaluationId, revisionId), Action.EDIT, body));
     }
 
+    @PutMapping("/{evaluationId}/attempts-limit")
+    public ResponseEntity<AttemptsLimit> attempts(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institutionId,
+            @PathVariable long classId, @PathVariable long evaluationId, @RequestBody byte[] body) {
+        return result(authoring.attempts(actor, new Scope(institutionId, classId, evaluationId, null), body));
+    }
+
     @PostMapping(REVISION + "/publish")
     public ResponseEntity<Receipt> publish(@AuthenticationPrincipal SessionPrincipal actor, @PathVariable long institutionId,
             @PathVariable long classId, @PathVariable long evaluationId, @PathVariable long revisionId, @RequestBody byte[] body) {
