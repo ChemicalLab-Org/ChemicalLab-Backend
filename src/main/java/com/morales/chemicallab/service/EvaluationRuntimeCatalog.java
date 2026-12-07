@@ -81,7 +81,7 @@ public class EvaluationRuntimeCatalog {
                 order by a.id limit ?
                 """.formatted(RECIPIENT,ROLE,EPISODE,filter),(rs,n)->new AttemptRow(rs.getLong(1),rs.getLong(2),
                 rs.getLong(3),rs.getLong(4),rs.getString(5),rs.getString(6),rs.getInt(7),
-                teacher?rs.getString(8):null,teacher&&rs.getBoolean(9)),parameters.toArray()),limit,AttemptRow::attemptId);
+                teacher?rs.getString(8):null,rs.getBoolean(9)),parameters.toArray()),limit,AttemptRow::attemptId);
         });
     }
 

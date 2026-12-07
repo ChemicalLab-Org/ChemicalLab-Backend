@@ -8,13 +8,13 @@ package com.morales.chemicallab.dto;
  * <ul>
  *   <li>{@link #DEADLINE_REACHED}: la revisión está disponible porque ya venció el plazo
  *       de la evaluación (fecha límite de la asignación).</li>
- *   <li>{@link #ALL_ASSIGNED_STUDENTS_FINISHED}: nombre histórico conservado para el
- *       cierre administrativo (archivo o desactivación de todas las asignaciones).
- *       Agotar intentos del padrón actual ya no desbloquea la revisión.</li>
- *   <li>{@link #LOCKED_WAITING_FOR_GROUP}: la revisión sigue bloqueada; existe una fecha
- *       límite futura de una asignación, aunque el padrón actual ya haya finalizado.</li>
- *   <li>{@link #NO_DEADLINE}: la revisión sigue bloqueada y la evaluación no tiene fecha
- *       límite para todas sus asignaciones; requiere cierre administrativo.</li>
+ *   <li>{@link #ALL_ASSIGNED_STUDENTS_FINISHED}: todas las alumnas asignadas usaron sus
+ *       intentos, o hubo cierre administrativo (archivo o desactivación de todas las
+ *       asignaciones).</li>
+ *   <li>{@link #LOCKED_WAITING_FOR_GROUP}: la revisión sigue bloqueada hasta que termine
+ *       el grupo o venza la última fecha límite.</li>
+ *   <li>{@link #NO_DEADLINE}: la revisión sigue bloqueada y alguna asignación no tiene
+ *       fecha límite; se abre cuando termine el grupo o con un cierre administrativo.</li>
  * </ul>
  */
 public enum ReviewUnlockReason {

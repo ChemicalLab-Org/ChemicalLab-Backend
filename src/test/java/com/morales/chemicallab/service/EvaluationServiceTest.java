@@ -35,15 +35,15 @@ class EvaluationServiceTest {
 
     @Test
     void futureEmptySectionMustBlockCorrectionBeforeAndAfterActivation() {
-        assertMembershipCannotUnlockCorrection(true);
+        assertRosterChangeEffectOnCorrection(true);
     }
 
     @Test
-    void finishedCurrentGroupMustBlockCorrectionBeforeAndAfterIncorporation() {
-        assertMembershipCannotUnlockCorrection(false);
+    void finishedGroupOpensCorrectionAndANewStudentLocksItAgain() {
+        assertRosterChangeEffectOnCorrection(false);
     }
 
-    private void assertMembershipCannotUnlockCorrection(boolean futureSection) {
+    private void assertRosterChangeEffectOnCorrection(boolean futureSection) {
         var owner = teacher(1L, "docente1");
         var pupil = student(2L, "T05A", "3", "A");
         var newcomer = student(3L, "T05NEW", "3", futureSection ? "B" : "A");
@@ -67,8 +67,9 @@ class EvaluationServiceTest {
         if (!futureSection) when(studentProfileRepository.findByGradeAndSection("3", "A")).thenReturn(List.of(pupil, newcomer));
         var after = service.getStudentAttemptResult("T05A", 20L);
         org.junit.jupiter.api.Assertions.assertAll(
-                () -> assertThat(before.reviewAvailable()).as("before roster change").isFalse(),
-                () -> assertThat(generalBefore.correctionVisible()).as("general DTO before roster change").isFalse(),
+                // Sin sección futura, el grupo actual terminó y la revisión se abre; la incorporación la bloquea otra vez.
+                () -> assertThat(before.reviewAvailable()).as("before roster change").isEqualTo(!futureSection),
+                () -> assertThat(generalBefore.correctionVisible()).as("general DTO before roster change").isEqualTo(!futureSection),
                 () -> assertThat(after.reviewAvailable()).as("after roster change").isFalse());
     }
 
@@ -861,11 +862,11 @@ class EvaluationServiceTest {
     }
 
     // =========================================================================
-    // 26. Agotar intentos del padrón no libera revisión hasta cerrar la asignación.
+    // 26. Terminó todo el grupo: la revisión se abre antes de la fecha límite.
     // =========================================================================
 
     @Test
-    void revisionDisponibleSoloTrasVencerAsignacionAunqueTodasFinalizaron() {
+    void revisionDisponibleCuandoTodasFinalizaronAntesDelPlazo() {
         StudentProfile alumno = student(5L, "EST0001", "3", "A");
         stubStudent(alumno);
         TeacherProfile docente = teacher(1L, "docente1");
@@ -880,12 +881,6 @@ class EvaluationServiceTest {
         var slot = assignment(40L, eval, docente, "3", "A", accessPolicy.now().plusHours(1));
         stubGroup(eval, slot, List.of(alumno));
         stubAttemptsUsed(eval, alumno, 1L);
-        var locked = service.getStudentAttemptResult("EST0001", 50L);
-        assertThat(locked.reviewAvailable()).isFalse();
-        assertThat(locked.pendingStudentsCount()).isZero();
-        assertThat(locked.answers()).isEmpty();
-        assertThat(locked.score()).isNull();
-        slot.setDueAt(accessPolicy.now().minusMinutes(1));
         when(questionRepository.findByEvaluationAndActiveTrueOrderByOrderIndexAsc(eval)).thenReturn(List.of(q));
         when(optionRepository.findByQuestionAndActiveTrueOrderByOrderIndexAsc(q))
                 .thenReturn(List.of(incorrecta, correcta));
@@ -895,7 +890,7 @@ class EvaluationServiceTest {
 
         assertThat(res.reviewAvailable()).isTrue();
         assertThat(res.canViewDetailedFeedback()).isTrue();
-        assertThat(res.reviewUnlockReason()).isEqualTo(ReviewUnlockReason.DEADLINE_REACHED);
+        assertThat(res.reviewUnlockReason()).isEqualTo(ReviewUnlockReason.ALL_ASSIGNED_STUDENTS_FINISHED);
         assertThat(res.answers().get(0).correctOptionText()).isEqualTo("CaO");
         assertThat(res.score()).isEqualTo(2);
     }

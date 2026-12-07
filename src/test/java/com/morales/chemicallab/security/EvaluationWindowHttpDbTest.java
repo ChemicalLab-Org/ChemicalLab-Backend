@@ -320,11 +320,12 @@ class EvaluationWindowHttpDbTest {
         correctionVisibleEverywhere(result); // changes in membership cannot reopen admission/review
     }
 
-    @Test void availableFinishedGroupBlocksCorrectionForNewAndReactivatedPupils() throws Exception {
+    @Test void availableFinishedGroupOpensCorrectionAndNewOrReactivatedPupilsLockItAgain() throws Exception {
         ok("PATCH", "teacher/" + exam + "/assignments/" + b + "/deactivate", teacherToken, "{}");
         long result = finishAndCloseCurrentPupil();
-        allRepresentationsHidden(result); // old policy leaked when the sole active pupil finished
+        correctionVisibleEverywhere(result); // the sole active pupil finished: the whole group did
         var enrolled = host.account(Role.ESTUDIANTE, host.teacher, "3", "A");
+        allRepresentationsHidden(result); // a newcomer can still answer
         String enrolledToken = host.login(enrolled);
         assertThat(ok("GET", "student/" + exam, enrolledToken, null).path("questionsVisible").asBoolean()).isTrue();
         long activeAttempt = begin(enrolledToken);
@@ -358,13 +359,14 @@ class EvaluationWindowHttpDbTest {
         correctionVisibleEverywhere(result);
     }
 
-    @Test void undatedFinishedGroupNeedsDefinitiveDeactivationToRevealCorrection() throws Exception {
+    @Test void undatedFinishedGroupOpensCorrectionUntilANewcomerArrives() throws Exception {
         host.sql().update("update evaluation_assignments set due_at=null where id=?", a);
         ok("PATCH", "teacher/" + exam + "/assignments/" + b + "/deactivate", teacherToken, "{}");
         long result = finishAndCloseCurrentPupil();
         clock.at(start.plusYears(1));
-        allRepresentationsHidden(result);
+        correctionVisibleEverywhere(result);
         var newcomer = host.account(Role.ESTUDIANTE, host.teacher, "3", "A");
+        allRepresentationsHidden(result);
         String token = host.login(newcomer);
         assertThat(studentListing(token).path("canStart").asBoolean()).isTrue();
         ok("PATCH", "teacher/" + exam + "/assignments/" + a + "/deactivate", teacherToken, "{}");

@@ -1626,13 +1626,12 @@ public class EvaluationService {
     // Mensaje para el estudiante mientras la revisión detallada sigue bloqueada.
     private static final String REVIEW_LOCKED_MESSAGE =
             "Tu evaluación fue enviada correctamente. La revisión estará disponible cuando "
-                    + "cierren las ventanas de todas las secciones, aunque las alumnas actuales hayan agotado sus intentos. "
-                    + "Las asignaciones sin fecha límite requieren que el docente las cierre.";
+                    + "todas las alumnas asignadas terminen sus intentos o cuando venza el plazo de todas las secciones.";
 
     /**
      * Disponibilidad de la revisión detallada de una evaluación para las estudiantes, con
      * el motivo del desbloqueo y el progreso general del grupo (sin nombres). Se calcula a
-     * partir del cierre definitivo de las asignaciones, no del padrón actual ni del intento individual.
+     * partir del cierre de las asignaciones o de que terminó todo el grupo, no del intento individual.
      */
     private record StudentReviewAvailability(
             boolean reviewAvailable,
@@ -1648,12 +1647,14 @@ public class EvaluationService {
     }
 
     /**
-     * La revisión requiere cierre definitivo de la admisión y escritura: todas las
-     * asignaciones activas vencieron, no queda ninguna asignación activa, o se archivó
-     * la evaluación. Las asignaciones futuras/vacías también cuentan. Una asignación
-     * sin dueAt requiere cierre explícito, aunque el padrón actual agotara sus intentos.
-     * Los contadores del padrón son informativos: altas, reactivaciones y cambios de
-     * sección nunca pueden deshacer el cierre de una ventana ni justificar exposición.
+     * La revisión se abre por cierre (todas las asignaciones activas vencieron, no queda
+     * ninguna activa o se archivó la evaluación) o porque terminó todo el grupo: cada
+     * asignación activa ya empezó, tiene al menos una alumna activa y todas usaron sus
+     * intentos sin ninguno en progreso. Una sección futura o sin alumnas impide esta
+     * segunda vía. Si después se incorpora o reactiva una alumna, la revisión vuelve a
+     * bloquearse; no deshace lo que ya se haya visto.
+     * Este motor es de un solo colegio (los perfiles no tienen institución); con varios
+     * colegios decide EvaluationRuntimeExecution, por matrícula vigente.
      */
     private StudentReviewAvailability computeReviewAvailability(Evaluation evaluation) {
         List<EvaluationAssignment> assignments = assignmentRepository.findByEvaluationOrderByAssignedAtDesc(evaluation);
@@ -1665,13 +1666,17 @@ public class EvaluationService {
         // alguna asignación activa. Se deduplican por id (una alumna podría cubrir dos
         // asignaciones con el mismo grado/sección). No se exponen sus nombres a nadie.
         Map<Long, StudentProfile> assignedStudents = new LinkedHashMap<>();
+        boolean everySectionReady = !activeAssignments.isEmpty();
         for (EvaluationAssignment assignment : activeAssignments) {
+            boolean hasStudents = false;
             for (StudentProfile candidate :
                     studentProfileRepository.findByGradeAndSection(assignment.getGrade(), assignment.getSection())) {
                 if (candidate.getUser() != null && Boolean.TRUE.equals(candidate.getUser().getActive())) {
                     assignedStudents.putIfAbsent(candidate.getId(), candidate);
+                    hasStudents = true;
                 }
             }
+            everySectionReady &= hasStudents && !accessPolicy.beforeStart(assignment);
         }
 
         int assignedCount = assignedStudents.size();
@@ -1696,7 +1701,8 @@ public class EvaluationService {
 
         // No active assignment means no new opportunity; in-progress attempts also
         // cannot write under this policy. Deactivation and archive therefore close safely.
-        boolean reviewAvailable = accessPolicy.reviewAvailable(evaluation, assignments);
+        boolean reviewAvailable = accessPolicy.reviewAvailable(evaluation, assignments)
+                || (everySectionReady && pendingCount == 0);
 
         ReviewUnlockReason reason;
         if (reviewAvailable) {
@@ -1720,10 +1726,8 @@ public class EvaluationService {
      * intento; con más intentos, debe haberlos usado todos.
      */
     private boolean studentFinishedAttempts(Evaluation evaluation, StudentProfile student) {
-        boolean canStillWrite = attemptRepository
-                .findByEvaluationAndStudentAndStatus(evaluation, student, AttemptStatus.IN_PROGRESS)
-                .map(accessPolicy::canWrite).orElse(false);
-        if (canStillWrite) return false;
+        if (attemptRepository.findByEvaluationAndStudentAndStatus(evaluation, student, AttemptStatus.IN_PROGRESS)
+                .isPresent()) return false;
         long attemptsUsed = attemptRepository.countByEvaluationAndStudent(evaluation, student);
         return attemptsUsed >= evaluation.getMaxAttempts();
     }
