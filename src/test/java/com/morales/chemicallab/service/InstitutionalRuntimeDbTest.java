@@ -169,6 +169,111 @@ class InstitutionalRuntimeDbTest {
     }
 
     @Test
+    void theOnlyStudentWithHerOnlyAttemptOpensTheReviewBeforeTheDeadline() {
+        var f = evaluation(1);
+        long pupil = student(f);
+        long finished = attempt(f, pupil, 1, "GRADED", true, "now()+interval '10 minutes'");
+        assertThat(resolve(f, Action.READ_CORRECTION, pupil, finished)).isEqualTo(Projection.OWN_CORRECTION);
+        assertThat(catalog.attempts(actor(pupil), SCHOOL, CLASS, f.delivery, false, 0, 25).items())
+            .singleElement().satisfies(row -> assertThat(row.gradeClosed()).isTrue());
+    }
+
+    @Test
+    void aPendingClassmateKeepsTheReviewLockedUntilSheSubmitsOrTheDeadlinePasses() {
+        var f = evaluation(1);
+        long pupil = student(f), peer = student(f);
+        long finished = attempt(f, pupil, 1, "GRADED", true, "now()+interval '10 minutes'");
+        denied(f, Action.READ_CORRECTION, pupil, finished);
+
+        // Un intento abierto, aun con su tiempo agotado, no cuenta como terminado antes de la fecha límite.
+        long running = attempt(f, peer, 1, "IN_PROGRESS", false, "now()+interval '10 minutes'");
+        denied(f, Action.READ_CORRECTION, pupil, finished);
+        sql.update("update evaluation_runtime.attempts set deadline=now()-interval '1 minute' where id=?", running);
+        denied(f, Action.READ_CORRECTION, pupil, finished);
+        sql.update("update evaluation_runtime.attempts set status='GRADED', submitted_at=now(), graded_at=now(),"
+            + " grade_closed=true, grade_closed_at=now() where id=?", running);
+        assertThat(resolve(f, Action.READ_CORRECTION, pupil, finished)).isEqualTo(Projection.OWN_CORRECTION);
+
+        // La regla por fecha se conserva: vencida la ventana, se abre aunque falte una alumna.
+        var due = evaluation(1);
+        long early = student(due);
+        student(due);
+        long sent = attempt(due, early, 1, "GRADED", true, "now()-interval '10 minutes'");
+        denied(due, Action.READ_CORRECTION, early, sent);
+        sql.update("update evaluation_runtime.deliveries set due_at=now()-interval '1 minute' where id=?", due.delivery);
+        assertThat(resolve(due, Action.READ_CORRECTION, early, sent)).isEqualTo(Projection.OWN_CORRECTION);
+    }
+
+    @Test
+    void everyAttemptMustBeUsedBeforeTheGroupCounts() {
+        var f = evaluation(2);
+        long pupil = student(f);
+        long first = attempt(f, pupil, 1, "GRADED", true, "now()+interval '10 minutes'");
+        denied(f, Action.READ_CORRECTION, pupil, first);
+        attempt(f, pupil, 2, "GRADED", true, "now()+interval '10 minutes'");
+        assertThat(resolve(f, Action.READ_CORRECTION, pupil, first)).isEqualTo(Projection.OWN_CORRECTION);
+    }
+
+    @Test
+    void everySectionMustHaveStartedHaveStudentsAndBeFinished() {
+        var f = evaluation(1);
+        long pupil = student(f);
+        long finished = attempt(f, pupil, 1, "GRADED", true, "now()+interval '10 minutes'");
+        long other = clazz(SCHOOL, 1);
+        var b = new Fixture(f.resource, f.revision, sql.queryForObject("""
+            insert into evaluation_runtime.deliveries(resource_id,revision_id,institution_id,class_id,starts_at,due_at)
+            values(?,?,?,?,now()-interval '1 day',now()+interval '30 days') returning id""",
+            Long.class, f.resource, f.revision, SCHOOL, other));
+        denied(f, Action.READ_CORRECTION, pupil, finished); // sección asignada sin alumnas
+
+        long peer = student(b, SCHOOL, other);
+        denied(f, Action.READ_CORRECTION, pupil, finished);
+        attempt(b, SCHOOL, other, peer, 1, "GRADED", true, "now()+interval '10 minutes'");
+        assertThat(resolve(f, Action.READ_CORRECTION, pupil, finished)).isEqualTo(Projection.OWN_CORRECTION);
+
+        sql.update("update evaluation_runtime.deliveries set starts_at=now()+interval '1 day' where id=?", b.delivery);
+        denied(f, Action.READ_CORRECTION, pupil, finished); // aún no empieza
+    }
+
+    @Test
+    void anOpenQuestionStillWaitsForTheTeacherToCloseTheGrade() {
+        var f = evaluation(1);
+        long pupil = student(f);
+        long sent = attempt(f, pupil, 1, "PENDING_MANUAL_REVIEW", false, "now()+interval '10 minutes'");
+        denied(f, Action.READ_CORRECTION, pupil, sent);
+        sql.update("update evaluation_runtime.attempts set status='GRADED', graded_at=now() where id=?", sent);
+        denied(f, Action.READ_CORRECTION, pupil, sent);
+        sql.update("update evaluation_runtime.attempts set grade_closed=true, grade_closed_at=now() where id=?", sent);
+        assertThat(resolve(f, Action.READ_CORRECTION, pupil, sent)).isEqualTo(Projection.OWN_CORRECTION);
+    }
+
+    @Test
+    void onlyAssignedStudentsWithACurrentEnrollmentInThatSchoolCount() {
+        var f = evaluation(1);
+        long pupil = student(f), former = student(f);
+        long finished = attempt(f, pupil, 1, "GRADED", true, "now()+interval '10 minutes'");
+        // Otro colegio con el mismo grado y sección, y su propia evaluación pendiente.
+        sql.update("insert into evaluation_runtime.institutions(id,name) overriding system value values(2,'Otro colegio') on conflict do nothing");
+        sql.update("""
+            insert into evaluation_runtime.periods(id,institution_id,name,valid_from,valid_until) overriding system value
+            values(2,2,'2026',now()-interval '30 days',now()+interval '300 days') on conflict do nothing""");
+        long foreign = clazz(2, 2);
+        sql.update("update evaluation_runtime.classes set name=(select name from evaluation_runtime.classes where id=?) where id=?", CLASS, foreign);
+        enroll(++nextAccount, 2, foreign);
+        denied(f, Action.READ_CORRECTION, pupil, finished); // por la compañera, no por el otro colegio
+
+        sql.update("update evaluation_runtime.enrollments set ended_at=now() where account_id=?", former);
+        assertThat(resolve(f, Action.READ_CORRECTION, pupil, finished)).isEqualTo(Projection.OWN_CORRECTION);
+
+        // Matriculada después de asignar: no es destinataria, no puede rendirla y no vuelve a bloquear.
+        enroll(++nextAccount, SCHOOL, CLASS);
+        assertThat(resolve(f, Action.READ_CORRECTION, pupil, finished)).isEqualTo(Projection.OWN_CORRECTION);
+        // Una destinataria que recupera el acceso sí vuelve a bloquear.
+        sql.update("update evaluation_runtime.enrollments set ended_at=null where account_id=?", former);
+        denied(f, Action.READ_CORRECTION, pupil, finished);
+    }
+
+    @Test
     void revisionsTellWhetherEachEvaluationBelongsToTheRequestedSection() {
         var f = evaluation(1);
         long other = CLASS + 1;
@@ -376,29 +481,54 @@ class InstitutionalRuntimeDbTest {
     }
 
     private long member(long account, String role) {
+        return member(account, role, SCHOOL);
+    }
+
+    private long member(long account, String role, long school) {
         long membership = sql.queryForObject("""
             insert into evaluation_runtime.memberships(institution_id,account_id,valid_from) values(?,?,now()-interval '30 days')
-            returning id""", Long.class, SCHOOL, account);
+            returning id""", Long.class, school, account);
         sql.update("insert into evaluation_runtime.roles(membership_id,institution_id,role,valid_from) values(?,?,?,now()-interval '30 days')",
-            membership, SCHOOL, role);
+            membership, school, role);
         return membership;
     }
 
-    private long student(Fixture f) {
-        long account = ++nextAccount;
+    /** Sección nueva: las otras pruebas reutilizan CLASS + 1 y el id 3. */
+    private long clazz(long school, long period) {
+        long id = 1000 + ++nextAccount;
+        sql.update("""
+            insert into evaluation_runtime.classes(id,institution_id,period_id,code,name) overriding system value
+            values(?,?,?,?,'Química')""", id, school, period, "X" + id);
+        return id;
+    }
+
+    private long enroll(long account, long school, long clazz) {
         sql.update("insert into user_accounts values(?, ?, true)", account, "alumno" + account);
-        long membership = member(account, "ESTUDIANTE");
-        long enrollment = sql.queryForObject("""
+        long membership = member(account, "ESTUDIANTE", school);
+        return sql.queryForObject("""
             insert into evaluation_runtime.enrollments(institution_id,class_id,membership_id,account_id,valid_from,valid_until)
             values(?,?,?,?,now()-interval '30 days',now()+interval '300 days') returning id""",
-            Long.class, SCHOOL, CLASS, membership, account);
+            Long.class, school, clazz, membership, account);
+    }
+
+    private long student(Fixture f) {
+        return student(f, SCHOOL, CLASS);
+    }
+
+    private long student(Fixture f, long school, long clazz) {
+        long account = ++nextAccount;
+        long enrollment = enroll(account, school, clazz);
         sql.update("""
             insert into evaluation_runtime.recipients(delivery_id,resource_id,revision_id,institution_id,class_id,enrollment_id,account_id)
-            values(?,?,?,?,?,?,?)""", f.delivery, f.resource, f.revision, SCHOOL, CLASS, enrollment, account);
+            values(?,?,?,?,?,?,?)""", f.delivery, f.resource, f.revision, school, clazz, enrollment, account);
         return account;
     }
 
     private long attempt(Fixture f, long account, int number, String status, boolean closed, String deadline) {
+        return attempt(f, SCHOOL, CLASS, account, number, status, closed, deadline);
+    }
+
+    private long attempt(Fixture f, long school, long clazz, long account, int number, String status, boolean closed, String deadline) {
         var recipient = sql.queryForMap("select id,enrollment_id from evaluation_runtime.recipients where delivery_id=? and account_id=?",
             f.delivery, account);
         return sql.queryForObject("""
@@ -408,7 +538,7 @@ class InstitutionalRuntimeDbTest {
             values(?,?,?,?,?,?,?,?,?,1,?,md5('x'),'{}'::jsonb,'[]'::jsonb,now()-interval '30 minutes',%s,?,?,
               case when ?='IN_PROGRESS' then null else now()-interval '15 minutes' end,
               case when ?='GRADED' then now()-interval '15 minutes' end, case when ? then now()-interval '15 minutes' end)
-            returning id""".formatted(deadline), Long.class, f.resource, f.resource, SCHOOL, CLASS, f.delivery, f.revision,
+            returning id""".formatted(deadline), Long.class, f.resource, f.resource, school, clazz, f.delivery, f.revision,
             recipient.get("id"), account, recipient.get("enrollment_id"), number, status, closed, status, status, closed);
     }
 

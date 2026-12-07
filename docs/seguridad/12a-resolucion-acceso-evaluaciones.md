@@ -108,6 +108,10 @@ supervisión, revisión ni calificación de intentos.
 
 ## T05, conservación y F03
 
+> Desde el 7-12-2026 `EvaluationService` y el flujo institucional nativo abren además la
+> revisión cuando termina todo el grupo ([T05](02-05-evaluaciones-ventanas.md#política-de-corrección)).
+> Este resolutor de ensayo conserva la regla anterior, más restrictiva.
+
 Se comparte `EvaluationAccessPolicy.reviewAvailable` con el cálculo existente de
 `EvaluationService`: misma política de cierre global, sin cambiar el motor ni
 conectar el nuevo servicio. La exposición individual legacy llama también a

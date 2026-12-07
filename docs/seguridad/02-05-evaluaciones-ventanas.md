@@ -41,6 +41,33 @@ se mantienen; ID de intento o asignación enviado por cliente no concede acceso.
 
 ## Política de corrección
 
+> **Cambio del 7-12-2026: la revisión también se abre cuando termina todo el grupo.**
+> Se mantiene la apertura por cierre descrita abajo y se añade una segunda vía: cada
+> asignación activa ya empezó, tiene al menos una alumna con acceso vigente y todas
+> usaron **todos** sus intentos, sin ninguno en progreso.
+>
+> - Una sección asignada sin alumnas, o que aún no empieza, impide esta vía; se espera
+>   a su fecha límite o a que el docente la retire.
+> - Un intento abierto cuyo tiempo se agotó pero no se envió sigue contando como en
+>   progreso para esta vía. Para la vía por fecha no bloquea, como antes.
+> - La nota sigue exigiendo calificación cerrada: automática si solo hay opción múltiple,
+>   del docente si hay preguntas abiertas.
+> - **Flujo institucional** (`EvaluationRuntimeExecution`, el de producción): cuentan las
+>   destinatarias con matrícula, membresía, rol y cuenta vigentes en esa sección de ese
+>   colegio. Quien se matricula después de asignar no es destinataria, no puede rendir y
+>   no bloquea. Igual que en la vía por fecha, todas las notas de la evaluación deben
+>   estar cerradas.
+> - **Motor original** (`EvaluationService`, de un solo colegio): cuentan las alumnas
+>   activas de ese grado y sección; una alumna nueva vuelve a bloquear la revisión.
+> - **Riesgo aceptado:** volver a bloquear no deshace lo ya visto. Una alumna reactivada,
+>   o una sección asignada después de abrirse las notas, puede rendir cuando otras ya
+>   vieron las respuestas. Para otra convocatoria conviene otra evaluación.
+> - El resolutor de ensayo `EvaluationDeliveryAccessService` (solo perfil `test`) conserva
+>   la regla anterior, más restrictiva.
+>
+> Donde este documento diga que agotar los intentos no libera la corrección, describe la
+> decisión original de T05, sustituida por esta nota.
+
 `EvaluationAccessPolicy` concentra ventana, admisión, escritura y exposición;
 `EvaluationService.computeReviewAvailability` resuelve el cierre definitivo de **todas**
 las asignaciones activas, incluso vacías o futuras. Una sección
@@ -55,8 +82,7 @@ asignación sin dueAt sigue abierta hasta un cierre administrativo explícito.
 Los contadores finished/pending conservan su sentido de intentos agotados, aunque
 la ventana haya cerrado para alguien que aún no terminó. El motivo histórico
 `ALL_ASSIGNED_STUDENTS_FINISHED` se conserva como nombre histórico para cierre
-administrativo; no implica que todas tengan una respuesta enviada. Agotar los
-intentos del padrón actual **no libera corrección**, ni siquiera con pending=0.
+administrativo y desde el 7-12-2026 también indica que todo el grupo terminó.
 
 La corrección requiere además `GRADED` y `gradeClosed=true`. Se aplica al DTO general
 de inicio/consulta/guardado/envío/salida y al detalle/listado de resultados. Antes
