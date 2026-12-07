@@ -277,14 +277,16 @@ public class NewEvaluationExecutionService {
         if(operation.equals("SAVE")) {
             if(!answersOpen(a,now))throw denied();
             save(q,content,answers,answer,order(a),cursor,now);
-            if(content.sequential)cursor++;
+            // Corregir una pregunta anterior no mueve el avance: solo responder la actual abre la siguiente.
+            if(content.sequential && order(a).indexOf(answer.questionId())==cursor)cursor++;
         } else if(operation.equals("SUBMIT")) {
             boolean open=answersOpen(a,now);
             if(open && !content.sequential && submitted!=null) {
                 if(submitted.size()>200)throw denied();Set<Long> seen=new HashSet<>();
                 for(Answer value:submitted){if(value==null || !seen.add(value.questionId()))throw denied();save(q,content,answers,value,order(a),cursor,now);}
             }
-            if(open && !exit)for(var question:content.questions)if(question.open() && question.required() && !answered(answers,question.id()))throw denied();
+            // Con el plazo vigente no se envía con preguntas en blanco. Al vencer el tiempo, o al salir, cuenta lo guardado.
+            if(open && !exit)for(var question:content.questions)if(!complete(question,answers.path(Long.toString(question.id()))))throw unanswered();
             for(var question:content.questions)if(question.open() && !answers.has(Long.toString(question.id())))answers.set(Long.toString(question.id()),json.createObjectNode().putNull("text").put("reviewed",false));
             a.put("submitted_at",Timestamp.from(now));recalculate(a,answers,adjustments,content,now);
             if(a.get("status").equals("GRADED")){a.put("grade_closed",true);a.put("grade_closed_at",Timestamp.from(now));}
@@ -319,15 +321,16 @@ public class NewEvaluationExecutionService {
     private void save(Request q,PublishedEvaluationContent content,ObjectNode answers,Answer answer,List<Long> order,int cursor,Instant at) {
         if(answer==null || answer.revisionId()==null || answer.revisionId()!=q.revisionId() || answer.questionId()==null)throw denied();
         var question=content.question(answer.questionId());
-        if(content.sequential && (cursor>=order.size() || order.get(cursor).longValue()!=question.id()))throw denied();
+        // Una por una: la pregunta actual o una anterior, nunca una que todavía no se abrió.
+        if(content.sequential && order.indexOf(question.id())>=Math.min(cursor+1,order.size()))throw denied();
         var value=json.createObjectNode().put("savedAt",at.toString()).put("reviewed",false);
         if(question.open()) {
             if(answer.selectedOptionId()!=null)throw denied();value.put("text",normalize(answer.answerText(),3000,false));
-            if(content.sequential && question.required() && !answered(value))throw denied();
         } else {
             if(answer.answerText()!=null || answer.selectedOptionId()!=null && question.options().stream().noneMatch(o->o.id()==answer.selectedOptionId()))throw denied();
             if(answer.selectedOptionId()==null)value.putNull("option");else value.put("option",answer.selectedOptionId());
         }
+        if(content.sequential && !complete(question,value))throw unanswered();
         answers.set(Long.toString(question.id()),value);
     }
     private void recalculate(Map<String,Object> a,ObjectNode answers,ArrayNode adjustments,PublishedEvaluationContent content,Instant now) {
@@ -356,7 +359,8 @@ public class NewEvaluationExecutionService {
     }
     private List<Long> order(Map<String,Object>a){List<Long> result=new ArrayList<>();for(JsonNode n:tree(a.get("question_order").toString()))result.add(PublishedEvaluationContent.id(n));return List.copyOf(result);}
     private boolean answersOpen(Map<String,Object>a,Instant now){Instant deadline=time(a,"deadline");return a.get("status").equals("IN_PROGRESS") && (deadline==null||now.isBefore(deadline));}
-    private boolean answered(ObjectNode answers,long id){return answered(answers.path(Long.toString(id)));}
+    private boolean complete(PublishedEvaluationContent.Question question,JsonNode value){return question.open()?answered(value):nullableLong(value,"option")!=null;}
+    private static ResponseStatusException unanswered(){return new ResponseStatusException(HttpStatus.FORBIDDEN,"Faltan preguntas por responder.");}
     private boolean answered(JsonNode value){return value.path("text").isTextual() && !value.path("text").asText().isBlank();}
     private String normalize(String value,int maximum,boolean required){if(value!=null && value.length()>maximum)throw denied();value=value==null?null:value.trim();if(value!=null && value.isEmpty())value=null;if(required && value==null)throw denied();return value;}
     private SystemLog event(SessionPrincipal actor,LogEventType type,String operation,long evaluation,UUID key){return SystemLog.builder().eventType(type).category(LogCategory.EVALUATION).severity(LogSeverity.INFO).actorUserId(actor.userId()).actorRole(actor.role()).targetType("ContextResolution").targetId(evaluation).action(operation+"_NEW_EXECUTION").description(operation+"_NEW_EXECUTION").outcome("SUCCESS").correlationId(key).build();}

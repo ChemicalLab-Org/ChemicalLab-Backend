@@ -103,6 +103,8 @@ class NewEvaluationExecutionDbTest {
     long begun() throws Exception{return begin(q,op()).path("attemptId").asLong();}
     JsonNode save(Request x,long attempt,UUID id,long question,Long option,String text) throws Exception{return ok(send("POST",h.pupil,x,"/own-attempts/"+attempt+"/answers",body(id,"answer",answer(x,question,option,text))));}
     JsonNode submit(Request x,long attempt,UUID id,List<Map<String,Object>> answers) throws Exception{return ok(send("POST",h.pupil,x,"/own-attempts/"+attempt+"/submit",body(id,"answers",answers)));}
+    /** Las dos preguntas de payload() respondidas: con el plazo vigente no se envía con preguntas en blanco. */
+    List<Map<String,Object>> complete(Request x,String text){long offset=count("select (payload->'questions'->0->>'id')::bigint from t11b8_revisions where id=?",x.revisionId())-17;return List.of(answer(x,17+offset,null,text),answer(x,18+offset,32+offset,null));}
     JsonNode own(Request x,long attempt) throws Exception{return ok(send("GET",h.pupil,x,"/own-attempts/"+attempt,null));}
     String review(long attempt){return "/attempts/"+attempt+"/review";}
     JsonNode teacher(long attempt,String suffix,Object...fields) throws Exception{return ok(send("POST",h.teacher,q,review(attempt)+suffix,body(op(),fields)));}
@@ -202,7 +204,10 @@ class NewEvaluationExecutionDbTest {
         denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(op(),"answer",answer(q,18,31L,null))));
         denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(op(),"answer",answer(q,17,null,"  "))));
         UUID key=op();var result=save(q,a,key,17,null,"Required");assertThat(save(q,a,key,17,null,"Required")).isEqualTo(result);
-        denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(op(),"answer",answer(q,17,null,"Backwards"))));
+        denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(op(),"answer",answer(q,18,null,null))));
+        // Corregir una pregunta anterior se prueba en InstitutionalAnswerBeforeAdvancingDbTest: t12f exige avanzar al guardar.
+        denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(op(),"answer",answer(q,17,null,"  "))));
+        denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(op())));
         save(q,a,op(),18,31L,null);var before=own(q,a);submit(q,a,op(),List.of(answer(q,17,null,"Ignored"),answer(q,999,999L,null)));
         var after=own(q,a);assertThat(after.path("currentQuestionIndex").asInt()).isEqualTo(2);assertThat(after.path("questionOrder")).isEqualTo(before.path("questionOrder"));
         assertThat(after.path("answers").toString()).contains("Required").doesNotContain("Ignored");
@@ -227,7 +232,9 @@ class NewEvaluationExecutionDbTest {
             denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(op(),"answer",value)));
         var wrong=answer(q,17,null,"Revision");wrong.put("revisionId",e.aRevision);denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(op(),"answer",wrong)));
         assertThat(state()).isEqualTo(before);
-        submit(q,a,op(),List.of(answer(q,17,null,"Required")));assertThat(own(q,a).path("status").asText()).isEqualTo("PENDING_MANUAL_REVIEW");
+        denied(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(op(),"answers",List.of(answer(q,17,null,"Required")))));
+        assertThat(state()).as("una alternativa sin marcar también impide el envío manual").isEqualTo(before);
+        submit(q,a,op(),complete(q,"Required"));assertThat(own(q,a).path("status").asText()).isEqualTo("PENDING_MANUAL_REVIEW");
     }
     @Test void exitFinishesWithSavedAnswersWithoutRequiringOpenQuestionsAndReplaysOnlyItself() throws Exception {
         long a=begun();save(q,a,op(),18,31L,null);
@@ -241,7 +248,7 @@ class NewEvaluationExecutionDbTest {
         assertThat(count("select count(*) from system_logs where correlation_id=? and outcome='SUCCESS' and action='SUBMIT_NEW_EXECUTION' and description='EXIT_NEW_EXECUTION'",key)).isEqualTo(1);
     }
     @Test void coTeachingRevocationAdminAndSelfGradingRequireCurrentFaculties() throws Exception {
-        long a=begun();submit(q,a,op(),List.of(answer(q,17,null,"Original")));
+        long a=begun();submit(q,a,op(),complete(q,"Original"));
         for(String token:List.of(h.pupil,h.peer,h.admin)) {denied(send("GET",token,q,review(a),null));denied(send("POST",token,q,review(a)+"/answers/17",body(op(),"score",1)));}
         var delegation=f.app.getBean(DelegationMaintenanceService.class);
         long member=count("select id from institution_memberships where institution_id=? and account_id=?",r.institution,f.otherTeacher.getId());
@@ -256,8 +263,8 @@ class NewEvaluationExecutionDbTest {
     @Test void globalExposureIncludesFutureEmptyUndatedDeliveriesAndAllExecutionGrades() throws Exception {
         long future=revisions.assign(q.revisionId(),r.institution,r.otherClass,Instant.now().plusSeconds(600),null,op());
         Request other=successor(q,r.classId,r.episode,100,"ALL_AT_ONCE",false);resolve(q,null);
-        long a=begun();submit(q,a,op(),List.of(answer(q,17,null,"First")));teacher(a,"/answers/17","score",2);teacher(a,"/close");
-        long second=begin(other,op()).path("attemptId").asLong();submit(other,second,op(),List.of(answer(other,117,null,"Pending grade")));
+        long a=begun();submit(q,a,op(),complete(q,"First"));teacher(a,"/answers/17","score",2);teacher(a,"/close");
+        long second=begin(other,op()).path("attemptId").asLong();submit(other,second,op(),complete(other,"Pending grade"));
         revisions.closeDelivery(q.deliveryId(),1,op());revisions.closeDelivery(other.deliveryId(),1,op());resolve(q,null);
         denied(send("GET",h.pupil,q,"/own-attempts/"+a+"/correction",null));
         revisions.closeDelivery(future,1,op());resolve(q,null);
@@ -270,7 +277,7 @@ class NewEvaluationExecutionDbTest {
     @Test void idempotenceBindsContentActorSessionAndNeverDuplicatesAdjustmentsOrClosures() throws Exception {
         UUID start=op();long a=begin(q,start).path("attemptId").asLong();UUID key=op();save(q,a,key,17,null,"Saved");
         assertThat(send("POST",h.pupil,q,"/own-attempts/"+a+"/answers",body(key,"answer",answer(q,17,null,"Changed"))).statusCode()).isEqualTo(409);
-        submit(q,a,op(),null);teacher(a,"/answers/17","score",2);
+        submit(q,a,op(),List.of(answer(q,18,32L,null)));teacher(a,"/answers/17","score",2);
         UUID add=op();String addition=body(add,"amount",-1,"reason","Bound");var result=ok(send("POST",h.teacher,q,review(a)+"/adjustments",addition));
         assertThat(ok(send("POST",h.teacher,q,review(a)+"/adjustments",addition))).isEqualTo(result);assertThat(result.path("childId").asLong()).isEqualTo(1);
         teacher(a,"/adjustments/1/void");teacher(a,"/close");assertThat(ok(send("POST",h.teacher,q,review(a)+"/adjustments",addition))).isEqualTo(result);
@@ -281,10 +288,10 @@ class NewEvaluationExecutionDbTest {
     @Test void mandatoryAuditFailureRollsBackConsumptionAnswersGradesAndClosure() throws Exception {
         for(String action:List.of("START","SAVE","SUBMIT","GRADE","CLOSE")) {
             long a=action.equals("START")?0:begun();
-            if(Set.of("GRADE","CLOSE").contains(action))submit(q,a,op(),List.of(answer(q,17,null,"Before failure")));
+            if(Set.of("GRADE","CLOSE").contains(action))submit(q,a,op(),complete(q,"Before failure"));
             if(action.equals("CLOSE"))teacher(a,"/answers/17","score",2);
             String suffix=switch(action){case "START"->"/own-attempts";case "SAVE"->"/own-attempts/"+a+"/answers";case "SUBMIT"->"/own-attempts/"+a+"/submit";case "GRADE"->review(a)+"/answers/17";default->review(a)+"/close";};
-            String body=switch(action){case "SAVE"->body(op(),"answer",answer(q,17,null,"Atomic"));case "SUBMIT"->body(op(),"answers",List.of(answer(q,17,null,"Atomic")));case "GRADE"->body(op(),"score",1);default->body(op());};
+            String body=switch(action){case "SAVE"->body(op(),"answer",answer(q,17,null,"Atomic"));case "SUBMIT"->body(op(),"answers",complete(q,"Atomic"));case "GRADE"->body(op(),"score",1);default->body(op());};
             var before=state();
             sql().execute("create function fixture_new_audit_fail() returns trigger language plpgsql as $$ begin if NEW.action='"+action+"_NEW_EXECUTION' then raise exception 'fixture audit failure';end if;return NEW;end $$");
             sql().execute("create trigger fixture_new_audit_fail before insert on system_logs for each row execute function fixture_new_audit_fail()");
@@ -298,9 +305,9 @@ class NewEvaluationExecutionDbTest {
     @Test void institutionalQuotaFailureRollsBackEachGrowingAggregateAndItsReceipt() throws Exception {
         e.c.b.service.limit(q.institutionId(),"ORIGINAL",1000000,268435456,op());long a=begun();
         e.c.b.service.limit(q.institutionId(),"ORIGINAL",1,1,op());var before=state();
-        assertThat(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(op(),"answers",List.of(answer(q,17,null,"Quota")))).statusCode()).isEqualTo(503);
+        assertThat(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(op(),"answers",complete(q,"Quota"))).statusCode()).isEqualTo(503);
         assertThat(state()).isEqualTo(before);e.c.b.service.limit(q.institutionId(),"ORIGINAL",1000000,268435456,op());
-        submit(q,a,op(),List.of(answer(q,17,null,"Quota")));teacher(a,"/answers/17","score",2);
+        submit(q,a,op(),complete(q,"Quota"));teacher(a,"/answers/17","score",2);
         e.c.b.service.limit(q.institutionId(),"ORIGINAL",1,1,op());before=state();assertThat(send("POST",h.teacher,q,review(a)+"/close",body(op())).statusCode()).isEqualTo(503);assertThat(state()).isEqualTo(before);
     }
     @Test void finalSessionRevalidationRollsBackAnAlreadyFinishedOperation() throws Exception {
@@ -312,7 +319,7 @@ class NewEvaluationExecutionDbTest {
         sql().update("update account_sessions set expires_at=date_trunc('second',clock_timestamp())+interval '18 seconds' where id=?",principal.sessionId());
         var session=f.app.getBean(com.morales.chemicallab.repository.AccountSessionRepository.class).findById(principal.sessionId()).orElseThrow();
         h.pupil=f.app.getBean(JwtService.class).generateToken(f.student,session);ReflectionTestUtils.setField(service,"jdbc",spy);
-        try{assertThat(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(op(),"answers",List.of(answer(q,17,null,"Must rollback")))).statusCode()).isEqualTo(401);}
+        try{assertThat(send("POST",h.pupil,q,"/own-attempts/"+a+"/submit",body(op(),"answers",complete(q,"Must rollback"))).statusCode()).isEqualTo(401);}
         finally{ReflectionTestUtils.setField(service,"jdbc",sql());}
         assertThat(finished).isTrue();assertThat(state()).isEqualTo(before);
     }
@@ -348,7 +355,7 @@ class NewEvaluationExecutionDbTest {
     }
     @Test void lastOpportunitySerializesTwoIndependentHttpProcessesAcrossDeliveries() throws Exception {
         Request other=successor(q,r.otherClass,r.otherEpisode,100,"ALL_AT_ONCE",false);resolve(q,null);
-        for(int i=0;i<2;i++){long a=begun();submit(q,a,op(),List.of(answer(q,17,null,"Historical consumption")));}
+        for(int i=0;i<2;i++){long a=begun();submit(q,a,op(),complete(q,"Historical consumption"));}
         var processes=new ArrayList<Process>();var stops=new ArrayList<Path>();var origins=new ArrayList<String>();
         var dir=Files.createDirectories(Path.of("target/t12f-processes",f.schema)).toAbsolutePath();var pool=Executors.newFixedThreadPool(2);
         try {
@@ -373,7 +380,7 @@ class NewEvaluationExecutionDbTest {
                 assertThat(count("select count(*) from "+ctl+".attempts where resource_id=? and status='IN_PROGRESS'",resource(q))).isEqualTo(1);
                 Request winner=a.statusCode()==200?q:other;JsonNode result=ok(a.statusCode()==200?a:b);long target=result.path("attemptId").asLong();
                 assertThat(ok(send("POST",h.pupil,winner,"/own-attempts",a.statusCode()==200?b1:b2))).isEqualTo(result);
-                submit(winner,target,op(),List.of(answer(winner,winner==q?17:117,null,"Last")));
+                submit(winner,target,op(),complete(winner,"Last"));
                 denied(send("POST",h.pupil,q,"/own-attempts",body(op())));denied(send("POST",h.pupil,other,"/own-attempts",body(op())));
                 Files.writeString(dir.resolve("evidence.json"),f.json.writeValueAsString(Map.of("osPids",processes.stream().map(Process::pid).toList(),"blocked",blocked,"statuses",List.of(a.statusCode(),b.statusCode()),"attempts",3,"lastNumber",result.path("attemptNumber").asInt())));
             }
@@ -430,7 +437,7 @@ class NewEvaluationExecutionDbTest {
         } finally {for(String prefix:List.of("t12f_","t12e_","t12d_"))s.sql().execute("drop schema if exists "+prefix+suffix+" cascade");s.stop();}
     }
     @Test void readmissionWithAnotherEpisodeCannotRefundConsumptionOrRetargetOldAttempt() throws Exception {
-        q=prepare(r.institution,r.classId,r.episode,1,"ALL_AT_ONCE",false,Instant.now().plusSeconds(900));resolve(q,null);long a=begun();submit(q,a,op(),List.of(answer(q,17,null,"Historical")));
+        q=prepare(r.institution,r.classId,r.episode,1,"ALL_AT_ONCE",false,Instant.now().plusSeconds(900));resolve(q,null);long a=begun();submit(q,a,op(),complete(q,"Historical"));
         long recipient=count("select id from t11b8_recipients where delivery_id=?",q.deliveryId());
         revisions.recipient(q.deliveryId(),f.student.getId(),r.episode,1,false,op());r.academic.transitionEnrollment(r.episode,Enrollment.Status.WITHDRAWN,Instant.now());
         Instant at=Instant.now();var episode=r.academic.createEnrollment(r.institution,r.classId,r.member,at,r.until,at);r.academic.transitionEnrollment(episode.id(),Enrollment.Status.ACTIVE,Instant.now());
@@ -452,7 +459,7 @@ class NewEvaluationExecutionDbTest {
         denied(send("GET",h.pupil,choice,"/own-attempts/"+a+"/correction",null));
         long active=begun();revisions.resourceState(resource(q),1,"WITHDRAWN",false,false,op());resolve(q,null);
         denied(send("POST",h.pupil,q,"/own-attempts/"+active+"/answers",body(op(),"answer",answer(q,17,null,"Withdrawn"))));
-        denied(send("POST",h.pupil,q,"/own-attempts/"+active+"/submit",body(op(),"answers",List.of(answer(q,17,null,"Withdrawn")))));
+        denied(send("POST",h.pupil,q,"/own-attempts/"+active+"/submit",body(op(),"answers",complete(q,"Withdrawn"))));
     }
     @Test void startCrossingItsWindowRollsBackTheFinishedReceiptAndConsumption() throws Exception {
         Instant due=Instant.now().plusSeconds(22);q=prepare(r.institution,r.classId,r.episode,3,"ALL_AT_ONCE",false,due);resolve(q,null);var before=state();

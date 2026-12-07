@@ -379,6 +379,12 @@ regenera** al consultar el intento ni al recargar: es estable durante todo el in
 es el mismo que usa el frontend para presentar las preguntas. La calificación es por
 pregunta, así que el orden no afecta el puntaje.
 
+> **Evaluaciones institucionales (dic 2026).** Las reglas de «sin retroceso» de abajo son las del motor anterior. En el
+> institucional (`NewEvaluationExecutionService`, el que usa producción): para abrir la siguiente pregunta hay que
+> responder la actual (alternativa marcada o texto no vacío, sea o no obligatoria); **se puede volver** a una anterior y
+> corregirla, sin dejarla en blanco y sin mover `currentQuestionIndex`; y en ambos modos un envío manual con el plazo
+> vigente y preguntas en blanco se rechaza. El cierre por tiempo agotado y «Salir» siguen aceptando preguntas en blanco.
+
 En el modo **`ONE_BY_ONE`** el avance es **secuencial y sin retroceso**, validado en el
 backend (no solo en el frontend):
 
