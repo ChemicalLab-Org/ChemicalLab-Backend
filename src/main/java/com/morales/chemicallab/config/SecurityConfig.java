@@ -185,7 +185,8 @@ public class SecurityConfig {
                 .toList();
         config.setAllowedOrigins(origins);
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
-        config.setAllowedHeaders(List.of("Authorization", "Content-Type"));
+        // Idempotency-Key: la envían los comandos de pizarra; sin ella el navegador bloquea el preflight.
+        config.setAllowedHeaders(List.of("Authorization", "Content-Type", "Idempotency-Key"));
         // Necesario para que el frontend pueda leer la cabecera Authorization en la respuesta
         config.setAllowCredentials(true);
         config.setExposedHeaders(List.of("Retry-After", "X-Correlation-ID"));
